@@ -88,6 +88,11 @@ const ORDER: [&str; 43] = [
 ];
 const ONCE: [&str; 9] = ["aqua_affinity", "binding_curse", "channeling", "flame", "infinity", "mending", "multishot", "silk_touch", "vanishing_curse"];
 
+/// Whether an enchantment has only one level, so that isn't said.
+pub fn only_once(name: &str) -> bool {
+    ONCE.contains(&short(name))
+}
+
 /// TropicalFish.Pattern and its COMMON_VARIANTS: a pattern, the fish's colour and the pattern's.
 const FISH: [(&str, i32); 12] = [
     ("kob", 0), ("sunstreak", 256), ("snooper", 512), ("dasher", 768), ("brinely", 1024), ("spotty", 1280), ("flopper", 1), ("stripey", 257), ("glitter", 513), ("blockfish", 769), ("betty", 1025),

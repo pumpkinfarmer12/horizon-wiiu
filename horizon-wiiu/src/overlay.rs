@@ -113,8 +113,14 @@ pub struct Overlay {
     pub score: i32,
     /// Frozen through.
     frozen: bool,
-    /// How hard the mount will jump, if there is one.
-    pub jump: Option<f32>,
+    /// How hard the mount will jump, if there is one, and whether it has to rest first.
+    pub jump: Option<(f32, bool)>,
+    /// The health of who is ridden, out of what.
+    pub mount: Option<(f32, f32)>,
+    /// The eyes are under water, and the bubble that last popped.
+    pub under: bool,
+    popped: i32,
+    pub pops: Option<(f32, f32)>,
     title: Option<(String, String, u32)>,
     subtitle: String,
     title_times: (u32, u32, u32),
@@ -160,6 +166,10 @@ impl Overlay {
             score: 0,
             frozen: false,
             jump: None,
+            mount: None,
+            under: false,
+            popped: 0,
+            pops: None,
             title: None,
             subtitle: String::new(),
             title_times: (10, 70, 20),
@@ -272,6 +282,14 @@ impl Overlay {
             n => (n + 1) % 110,
         };
         self.slept = asleep;
+        // Hud.playAirBubblePoppedSound.
+        let (full, popping, empty) = self.bubbles();
+        if !self.under {
+            self.popped = 0;
+        } else if full != popping && self.popped != popping {
+            self.popped = popping;
+            self.pops = Some((0.5 + 0.1 * (empty - 2).max(0) as f32, 1.0 + 0.1 * (empty - 4).max(0) as f32));
+        }
         self.effects.retain(|_, e| {
             e.left -= i32::from(e.left > 0);
             e.left != 0
@@ -660,30 +678,65 @@ impl Overlay {
                 c.sprite(name, left + i as f32 * 8.0, ay);
             }
         }
-        let hungry = if self.effects.contains_key(&effect::HUNGER) { "_hunger" } else { "" };
-        for i in 0..10 {
-            let x = right - i as f32 * 8.0 - 9.0;
-            let shake = self.saturation <= 0.0 && self.tick % (self.food as u32 * 3 + 1) == 0;
-            let fy = y + if shake { jitter(i as u32, 3) as f32 - 1.0 } else { 0.0 };
-            c.sprite(&format!("hud/food_empty{hungry}"), x, fy);
-            let half = i * 2 + 1;
-            if half < self.food {
-                c.sprite(&format!("hud/food_full{hungry}"), x, fy);
-            } else if half == self.food {
-                c.sprite(&format!("hud/food_half{hungry}"), x, fy);
-            }
-        }
-        if self.air < 300 {
-            let air = self.air.clamp(0, 300);
-            let (full, bursting) = (((air - 2) * 10 + 299) / 300, (air * 10 + 299) / 300);
+        let mount = self.mount.map_or(0, |(_, of)| ((of + 0.5) as i32 / 2).min(30));
+        if mount == 0 {
+            let hungry = if self.effects.contains_key(&effect::HUNGER) { "_hunger" } else { "" };
             for i in 0..10 {
                 let x = right - i as f32 * 8.0 - 9.0;
-                if i < full {
-                    c.sprite("hud/air", x, y - 10.0);
-                } else if i < bursting {
-                    c.sprite("hud/air_bursting", x, y - 10.0);
+                let shake = self.saturation <= 0.0 && self.tick % (self.food as u32 * 3 + 1) == 0;
+                let fy = y + if shake { jitter(i as u32, 3) as f32 - 1.0 } else { 0.0 };
+                c.sprite(&format!("hud/food_empty{hungry}"), x, fy);
+                let half = i * 2 + 1;
+                if half < self.food {
+                    c.sprite(&format!("hud/food_full{hungry}"), x, fy);
+                } else if half == self.food {
+                    c.sprite(&format!("hud/food_half{hungry}"), x, fy);
                 }
             }
+        }
+        // Hud.extractAirBubbles.
+        let (air, y) = (self.air.clamp(0, 300), y - 10.0 * ((mount + 9) / 10).max(1) as f32);
+        if self.under || air < 300 {
+            let (full, popping, empty) = self.bubbles();
+            for i in 1..=10 {
+                let x = right - (i - 1) as f32 * 8.0 - 9.0;
+                if i <= full {
+                    c.sprite("hud/air", x, y);
+                } else if full != popping && i == popping && self.under {
+                    c.sprite("hud/air_bursting", x, y);
+                } else if i > 10 - empty {
+                    c.sprite("hud/air_empty", x, y + if empty == 10 && self.tick % 2 == 0 { jitter(i as u32, 2) as f32 } else { 0.0 });
+                }
+            }
+        }
+    }
+
+    /// How many bubbles are whole, which one bursts, and how many are gone.
+    fn bubbles(&self) -> (i32, i32, i32) {
+        let air = self.air.clamp(0, 300);
+        let at = |off: i32| ((air + off) as f32 / 30.0).ceil() as i32;
+        (at(-2), at(0), 10 - at(i32::from(air != 0 && self.under)))
+    }
+
+    /// Hud.extractVehicleHealth: in place of the hunger.
+    fn draw_mount(&self, c: &mut Canvas) {
+        let Some((health, of)) = self.mount else { return };
+        let (mut left, health) = (((of + 0.5) as i32 / 2).min(30), health.ceil() as i32);
+        let (right, mut y, mut base) = (WIDTH / 2.0 + 91.0, HEIGHT - 39.0, 0);
+        while left > 0 {
+            let n = left.min(10);
+            left -= n;
+            for i in 0..n {
+                let x = right - i as f32 * 8.0 - 9.0;
+                c.sprite("hud/heart/vehicle_container", x, y);
+                let half = i * 2 + 1 + base;
+                if half < health {
+                    c.sprite("hud/heart/vehicle_full", x, y);
+                } else if half == health {
+                    c.sprite("hud/heart/vehicle_half", x, y);
+                }
+            }
+            (y, base) = (y - 10.0, base + 20);
         }
     }
 
@@ -691,10 +744,14 @@ impl Overlay {
     fn draw_bar(&self, c: &mut Canvas, gains: bool) {
         let (x, by) = ((WIDTH / 2.0).floor() - 91.0, HEIGHT - 29.0);
         let seeks = self.waypoints.any();
-        if let Some(jump) = self.jump.filter(|j| !seeks || *j > 0.0) {
+        if let Some((jump, rests)) = self.jump.filter(|(j, rests)| !seeks || *j > 0.0 || *rests) {
             // A mount's jump, in the same place.
             c.sprite("hud/jump_bar_background", x, by);
-            c.part("hud/jump_bar_progress", 0.0, 0.0, (jump * 183.0).floor().min(182.0), 5.0, x, by);
+            if rests {
+                c.sprite("hud/jump_bar_cooldown", x, by);
+            } else {
+                c.part("hud/jump_bar_progress", 0.0, 0.0, (jump * 183.0).floor().min(182.0), 5.0, x, by);
+            }
             return;
         }
         if seeks && !(gains && self.tick < self.gained) {
@@ -743,6 +800,9 @@ impl Overlay {
         }
         if matches!(mode, 0 | 2) {
             self.draw_bars(c);
+        }
+        if mode != 3 {
+            self.draw_mount(c);
         }
         self.draw_bar(c, matches!(mode, 0 | 2));
         // Hud.extractSleepOverlay.

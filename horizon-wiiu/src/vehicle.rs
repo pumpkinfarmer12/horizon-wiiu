@@ -1,5 +1,6 @@
-//! What the player rides and steers itself: boats (AbstractBoat) and mounts with a saddle
-//! (AbstractHorse and its kin). The server takes the rider's word for where they are, within reason.
+//! What the player rides and steers itself: boats (AbstractBoat), horses and camels (AbstractHorse),
+//! pigs and striders after their sticks (ItemBasedSteering), nautiluses and happy ghasts. The server
+//! takes the rider's word for where they are, within reason.
 
 use crate::pack::{Blocks, Models};
 use crate::player::{Input, Player};
@@ -8,7 +9,37 @@ use crate::world::World;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Boat,
-    Mount,
+    Horse,
+    Camel,
+    Pig,
+    Strider,
+    Nautilus,
+    Ghast,
+}
+
+/// What is known of the entity each tick.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Beast {
+    /// A camel that sits, gets up or lies down.
+    pub refuses: bool,
+    /// A strider out of the lava.
+    pub cold: bool,
+    /// Its steering item was just used: it runs for that many ticks.
+    pub boost: Option<i32>,
+    /// Attributes: how fast it walks and flies, and how strongly it jumps.
+    pub speed: f64,
+    pub flying: f64,
+    pub jump: f64,
+}
+
+/// Where a boat is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Status {
+    Water,
+    Under,
+    UnderFlowing,
+    Land,
+    Air,
 }
 
 pub struct Vehicle {
@@ -19,29 +50,109 @@ pub struct Vehicle {
     /// A boat's turning, in degrees a tick.
     pub spin: f32,
     pub paddles: [bool; 2],
-    /// Ticks the jump button has been held, and how hard that makes the jump.
-    charging: u32,
+    status: Status,
+    /// How fast a boat came down.
+    fell: f64,
+    /// Ticks the jump button has been held (below 0 just after a jump), and how hard that makes the jump.
+    charging: i32,
+    held: bool,
     pub charge: f32,
-    /// A jump let go: how hard.
-    pub leaps: Option<f32>,
-    /// Its own jump strength.
-    pub jump: f64,
+    /// A jump let go: how hard, in hundredths.
+    pub leaps: Option<i32>,
+    /// A jump that waits for the ground.
+    pending: f32,
+    /// Ticks until a camel or a nautilus can dash again.
+    pub cooldown: i32,
+    /// How far it is into a boost, and how long that takes.
+    boost: Option<(i32, i32)>,
 }
 
 impl Vehicle {
-    pub fn new(id: i32, kind: Kind, pos: [f64; 3], yaw: f32, width: f32, height: f32) -> Vehicle {
+    pub fn new(id: i32, kind: Kind, pos: [f64; 3], yaw: f32, width: f32, height: f32, models: &Models) -> Vehicle {
         let mut body = Player::new(pos);
         (body.yaw, body.width, body.height) = (yaw, f64::from(width), f64::from(height));
-        body.step = if kind == Kind::Boat { 0.0 } else { 1.0 };
-        body.walk_speed = 0.225;
-        Vehicle { id, kind, body, spin: 0.0, paddles: [false; 2], charging: 0, charge: 0.0, leaps: None, jump: 0.7 }
+        body.step = match kind {
+            Kind::Boat => 0.0,
+            Kind::Camel => 1.5,
+            _ => 1.0,
+        };
+        if kind == Kind::Strider {
+            body.strides = models.lava();
+        }
+        Vehicle {
+            id,
+            kind,
+            body,
+            spin: 0.0,
+            paddles: [false; 2],
+            status: Status::Water,
+            fell: 0.0,
+            charging: 0,
+            held: false,
+            charge: 0.0,
+            leaps: None,
+            pending: 0.0,
+            cooldown: 0,
+            boost: None,
+        }
+    }
+
+    /// LocalPlayer.jumpableVehicle.
+    pub fn jumps(&self) -> bool {
+        matches!(self.kind, Kind::Horse | Kind::Camel | Kind::Nautilus)
+    }
+
+    /// Whether running makes it faster.
+    pub fn sprints(&self) -> bool {
+        self.kind == Kind::Camel
     }
 
     /// One tick. `yaw` and `pitch` are the rider's.
-    pub fn tick(&mut self, input: Input, yaw: f32, world: &World, blocks: &Blocks, models: &Models) {
+    pub fn tick(&mut self, input: Input, (yaw, pitch): (f32, f32), beast: Beast, world: &World, blocks: &Blocks, models: &Models) {
+        if self.kind == Kind::Boat {
+            self.boat(input, world, blocks, models);
+            return;
+        }
+        if let Some(total) = beast.boost {
+            self.boost = Some((0, total));
+        }
+        if self.jumps() && !beast.refuses {
+            self.charges(input.jump);
+        }
         match self.kind {
-            Kind::Boat => self.boat(input, world, blocks, models),
-            Kind::Mount => self.mount(input, yaw, world, blocks, models),
+            Kind::Nautilus => self.nautilus(input, yaw, pitch, beast, world, blocks, models),
+            Kind::Ghast => self.ghast(input, yaw, pitch, beast, world, blocks, models),
+            _ => self.mount(input, yaw, beast, world, blocks, models),
+        }
+        self.cooldown -= i32::from(self.cooldown > 0);
+    }
+
+    /// LocalPlayer.aiStep: the jump grows while the button is held.
+    fn charges(&mut self, jump: bool) {
+        let was = std::mem::replace(&mut self.held, jump);
+        if self.cooldown > 0 {
+            self.charge = 0.0;
+            return;
+        }
+        if self.charging < 0 {
+            self.charging += 1;
+            if self.charging == 0 {
+                self.charge = 0.0;
+            }
+        }
+        if was && !jump {
+            self.charging = -10;
+            let n = (self.charge * 100.0) as i32;
+            self.leaps = Some(n);
+            if self.kind != Kind::Camel || self.body.on_ground {
+                // PlayerRideableJumping.getPlayerJumpPendingScale.
+                self.pending = if n >= 90 { 1.0 } else { 0.4 + 0.4 * n as f32 / 90.0 };
+            }
+        } else if jump && !was {
+            (self.charging, self.charge) = (0, 0.0);
+        } else if was {
+            self.charging += 1;
+            self.charge = if self.charging < 10 { self.charging as f32 * 0.1 } else { 0.8 + 2.0 / (self.charging - 9) as f32 * 0.1 };
         }
     }
 
@@ -54,20 +165,37 @@ impl Vehicle {
             let (lo, hi) = (lo.map(|v| v.floor() as i32), hi.map(|v| v.ceil() as i32));
             (lo[0]..hi[0]).flat_map(move |x| (lo[1]..hi[1]).flat_map(move |y| (lo[2]..hi[2]).map(move |z| [x, y, z])))
         };
-        // How high the water is round its bottom.
+        let fluid = |p: [i32; 3]| world.state(p[0], p[1], p[2]).map(|s| models.look(s).fluid).unwrap_or_default();
+        let top = |p: [i32; 3]| {
+            let f = fluid(p);
+            f.is_water().then(|| f64::from(p[1]) + if fluid([p[0], p[1] + 1, p[2]]).is_water() { 1.0 } else { f64::from(f.height()) })
+        };
+        // isUnderwater, checkInWater, getGroundFriction.
         let mut level = f64::MIN;
-        for [x, y, z] in cells(bb.min, [bb.max[0], bb.min[1] + 0.001, bb.max[2]]) {
-            let f = world.state(x, y, z).map(|s| models.look(s).fluid).unwrap_or_default();
-            if f.is_water() {
-                let above = world.state(x, y + 1, z).map(|s| models.look(s).fluid).unwrap_or_default();
-                let h = if above.is_water() { 1.0 } else { f64::from(f.height()) };
-                level = level.max(f64::from(y) + h);
+        let mut status = None;
+        for p in cells([bb.min[0], bb.max[1], bb.min[2]], [bb.max[0], bb.max[1] + 0.001, bb.max[2]]) {
+            if top(p).is_some_and(|t| bb.max[1] + 0.001 < t) {
+                let f = fluid(p);
+                level = bb.max[1];
+                if f.falls() || f.height() < 0.88 {
+                    status = Some(Status::UnderFlowing);
+                    break;
+                }
+                status = Some(Status::Under);
             }
         }
-        let (mut slow, mut lift) = (0.9, 0.0);
-        if level > bb.min[1] {
-            lift = (level - bb.min[1]) / b.height;
-        } else {
+        if status.is_none() {
+            for p in cells(bb.min, [bb.max[0], bb.min[1] + 0.001, bb.max[2]]) {
+                if let Some(t) = top(p) {
+                    level = level.max(t);
+                }
+            }
+            if level > bb.min[1] {
+                status = Some(Status::Water);
+            }
+        }
+        let mut slow = 0.9;
+        let mut status = status.unwrap_or_else(|| {
             // The ground under it: ice lets it slide.
             let (mut sum, mut n) = (0.0, 0);
             for [x, y, z] in cells([bb.min[0], bb.min[1] - 0.001, bb.min[2]], [bb.max[0], bb.min[1], bb.max[2]]) {
@@ -76,15 +204,47 @@ impl Vehicle {
                     n += 1;
                 }
             }
-            if n > 0 {
-                slow = sum / f64::from(n) / 2.0;
+            if n == 0 {
+                return Status::Air;
+            }
+            slow = sum / f64::from(n) / 2.0;
+            Status::Land
+        });
+        let (mut gravity, mut lift) = (0.04, 0.0);
+        if self.status == Status::Air && !matches!(status, Status::Air | Status::Land) {
+            // It comes down on the water and stays on top.
+            let mut over = bb.max[1].floor() as i32;
+            let end = (bb.max[1] - self.fell).ceil() as i32;
+            let above = loop {
+                if over >= end {
+                    break f64::from(end) + 1.0;
+                }
+                let h = cells([bb.min[0], f64::from(over), bb.min[2]], [bb.max[0], f64::from(over) + 1.0, bb.max[2]]).filter_map(|p| Some(top(p)? - f64::from(over))).fold(0.0, f64::max);
+                if h < 1.0 {
+                    break f64::from(over) + h;
+                }
+                over += 1;
+            };
+            let y = above - b.height + 0.101;
+            if b.fits(y - b.pos[1], world, blocks) {
+                (b.pos[1], b.vel[1]) = (y, 0.0);
+                self.fell = 0.0;
+            }
+            status = Status::Water;
+        } else {
+            match status {
+                Status::Water => lift = (level - bb.min[1]) / b.height,
+                Status::UnderFlowing => gravity = 7.0e-4,
+                Status::Under => (lift, slow) = (0.01, 0.45),
+                Status::Land | Status::Air => {}
+            }
+            b.vel = [b.vel[0] * slow, b.vel[1] - gravity, b.vel[2] * slow];
+            self.spin *= slow as f32;
+            if lift > 0.0 {
+                b.vel[1] = (b.vel[1] + lift * (0.04 / 0.65)) * 0.75;
             }
         }
-        b.vel = [b.vel[0] * slow, b.vel[1] - 0.04, b.vel[2] * slow];
-        self.spin *= slow as f32;
-        if lift > 0.0 {
-            b.vel[1] = (b.vel[1] + lift * (0.04 / 0.65)) * 0.75;
-        }
+        self.status = status;
         let (left, right, up, down) = (input.strafe > 0.3, input.strafe < -0.3, input.forward > 0.3, input.forward < -0.3);
         self.spin += f32::from(i8::from(right) - i8::from(left));
         let mut push = 0.0;
@@ -104,30 +264,113 @@ impl Vehicle {
         self.paddles = [right && !left || up, left && !right || up];
         let v = b.vel;
         b.move_by(v, world, blocks);
+        self.fell = b.vel[1];
     }
 
     /// AbstractHorse.tickRidden, getRiddenInput and executeRidersJump.
-    fn mount(&mut self, input: Input, yaw: f32, world: &World, blocks: &Blocks, models: &Models) {
+    fn mount(&mut self, input: Input, yaw: f32, beast: Beast, world: &World, blocks: &Blocks, models: &Models) {
         let b = &mut self.body;
-        b.yaw = yaw;
-        if input.jump {
-            self.charging += 1;
-            self.charge = if self.charging < 10 { self.charging as f32 * 0.1 } else { 0.8 + 2.0 / (self.charging - 9) as f32 * 0.1 };
-        } else if self.charging > 0 {
-            self.charging = 0;
-            let power = std::mem::take(&mut self.charge);
-            if b.on_ground {
-                let power = if power >= 0.9 { 1.0 } else { 0.4 + 0.4 * power / 0.9 };
-                b.vel[1] = self.jump * f64::from(power);
-                if input.forward > 0.0 {
-                    let (s, c) = f64::from(b.yaw).to_radians().sin_cos();
-                    b.vel[0] -= 0.4 * s * f64::from(power);
-                    b.vel[2] += 0.4 * c * f64::from(power);
+        if !beast.refuses {
+            b.yaw = yaw;
+        }
+        let mut forward = if input.forward <= 0.0 { input.forward * 0.25 } else { input.forward };
+        let mut strafe = input.strafe * 0.5;
+        if b.on_ground {
+            let power = f64::from(std::mem::take(&mut self.pending));
+            if power > 0.0 {
+                let (s, c) = f64::from(b.yaw).to_radians().sin_cos();
+                let up = beast.jump * b.jump_factor(world, blocks);
+                if self.kind == Kind::Camel {
+                    // Camel.executeRidersJump: it dashes.
+                    let far = f64::from(22.2222f32) * power * beast.speed * b.speed_factor(world, blocks);
+                    b.vel = [b.vel[0] - s * far, b.vel[1] + f64::from(1.4285f32) * power * up, b.vel[2] + c * far];
+                    self.cooldown = 55;
+                } else {
+                    b.vel[1] = up * power;
+                    if forward > 0.0 {
+                        b.vel[0] -= 0.4 * s * power;
+                        b.vel[2] += 0.4 * c * power;
+                    }
                 }
-                self.leaps = Some(power);
             }
         }
-        let forward = if input.forward <= 0.0 { input.forward * 0.25 } else { input.forward };
-        b.tick(Input { forward, strafe: input.strafe * 0.5, ..Input::default() }, world, blocks, models);
+        let mut speed = beast.speed;
+        match self.kind {
+            Kind::Camel => {
+                if beast.refuses {
+                    (forward, strafe) = (0.0, 0.0);
+                }
+                speed += if input.sprint && self.cooldown == 0 { f64::from(0.1f32) } else { 0.0 };
+            }
+            Kind::Pig | Kind::Strider => {
+                // ItemBasedSteering: it walks by itself, the rider says where.
+                (forward, strafe) = (1.0, 0.0);
+                let mut faster = 1.0;
+                if let Some((at, total)) = &mut self.boost {
+                    *at += 1;
+                    if *at > *total {
+                        self.boost = None;
+                    } else {
+                        faster += 1.15 * (f64::from(*at) / f64::from(*total) * core::f64::consts::PI).sin();
+                    }
+                }
+                speed *= faster * if self.kind == Kind::Pig { 0.225 } else if beast.cold { f64::from(0.35f32) } else { f64::from(0.55f32) };
+            }
+            _ => {}
+        }
+        b.walk_speed = speed as f32;
+        b.tick(Input { forward, strafe, ..Input::default() }, world, blocks, models);
+        if matches!(self.kind, Kind::Horse | Kind::Camel) {
+            b.float();
+        }
     }
+
+    /// Where a rider wants to go who looks up and down too.
+    fn heads(input: Input, pitch: f32) -> [f64; 3] {
+        let (s, c) = f64::from(pitch).to_radians().sin_cos();
+        let z = f64::from(input.forward) * 0.98;
+        let (forward, up) = match z {
+            0.0 => (0.0, 0.0),
+            z if z < 0.0 => (c * -0.5, s * 0.5),
+            _ => (c, -s),
+        };
+        [f64::from(input.strafe) * 0.98, up, forward]
+    }
+
+    /// AbstractNautilus.
+    #[allow(clippy::too_many_arguments)]
+    fn nautilus(&mut self, input: Input, yaw: f32, pitch: f32, beast: Beast, world: &World, blocks: &Blocks, models: &Models) {
+        let b = &mut self.body;
+        b.yaw += wrap(yaw - b.yaw) * 0.5;
+        let power = f64::from(std::mem::take(&mut self.pending));
+        if power > 0.0 {
+            let far = if b.in_water { f64::from(1.2f32) } else { 0.5 } * power * beast.speed * b.speed_factor(world, blocks);
+            let ((sp, cp), (sy, cy)) = (f64::from(pitch).to_radians().sin_cos(), f64::from(yaw).to_radians().sin_cos());
+            b.vel = [b.vel[0] - sy * cp * far, b.vel[1] - sp * far, b.vel[2] + cy * cp * far];
+            self.cooldown = 40;
+        }
+        let way = Self::heads(input, pitch);
+        if b.wets(world, blocks, models) {
+            b.drift(way, f64::from(0.0325f32) * beast.speed, 0.9, world, blocks);
+        } else {
+            b.walk_speed = (0.02 * beast.speed) as f32;
+            b.tick(Input { forward: way[2] as f32, strafe: way[0] as f32, ..Input::default() }, world, blocks, models);
+        }
+    }
+
+    /// HappyGhast.
+    #[allow(clippy::too_many_arguments)]
+    fn ghast(&mut self, input: Input, yaw: f32, pitch: f32, beast: Beast, world: &World, blocks: &Blocks, models: &Models) {
+        let b = &mut self.body;
+        b.yaw += wrap(yaw - b.yaw) * 0.08;
+        let mut way = Self::heads(input, pitch);
+        way[1] += if input.jump { 0.5 } else { 0.0 };
+        let way = way.map(|v| v * f64::from(3.9f32) * beast.flying);
+        let slow = if b.wets(world, blocks, models) { f64::from(0.8f32) } else { f64::from(0.91f32) };
+        b.drift(way, beast.flying * 5.0 / 3.0, slow, world, blocks);
+    }
+}
+
+fn wrap(d: f32) -> f32 {
+    (d + 180.0).rem_euclid(360.0) - 180.0
 }

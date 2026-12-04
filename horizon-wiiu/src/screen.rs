@@ -2,18 +2,21 @@
 //! creative one, and whatever the server opens. What a click does shows at once (`clicks.rs`); the
 //! server has the last word.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 use std::time::Instant;
 
 use horizon_protocol::item::{Component, Stack, component};
 use horizon_protocol::packets::play;
 
+use crate::bundle;
 use crate::cookbook::{self, Cookbook, Leaf};
 use crate::clicks::{self, Clicks, Input, OUTSIDE};
+use crate::maps::Maps;
 use crate::pack::{Item, Tab, TabKind};
 use crate::station::{self, Act, Cuts, Pressed, Station};
 use crate::text::{Words, rich};
+use crate::tome::Tome;
 use crate::ui::{self, Canvas, HEIGHT, INK, WHITE, WIDTH};
 
 pub type Slot = Option<Arc<Stack>>;
@@ -24,7 +27,7 @@ fn slot(stack: &Option<Stack>) -> Slot {
 
 /// What the canvas needs to know of a stack.
 pub fn seen(s: &Stack) -> ui::Stack {
-    ui::Stack { item: s.item, count: s.count, worn: s.damage(), glint: shines(s), look: crate::look::of(s) }
+    ui::Stack { item: s.item, count: s.count, worn: s.damage(), glint: shines(s), look: crate::look::of(s), full: crate::bundle::bar(s) }
 }
 
 /// Whether it has the enchanted sheen.
@@ -49,7 +52,25 @@ pub struct Names<'a> {
     /// The player's levels, and whether they don't matter.
     pub level: i32,
     pub creative: bool,
+    pub maps: &'a RefCell<Maps>,
 }
+
+/// Something with depth in a screen, drawn after what is flat.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Figure {
+    /// The player, looking at the cursor.
+    Me { to: (f32, f32) },
+    /// An animal, by its number.
+    Mount { id: i32, to: (f32, f32) },
+    /// An armour stand with something on.
+    Stand(Option<i32>),
+    /// A map, with a sheet under it at this place from its corner.
+    Map { id: i32, sheet: Option<(f32, f32)> },
+    Tome,
+}
+
+/// A figure, where its middle (or corner) is, and how long a block (or a map's pixel) is there.
+pub type Shown = (Figure, (f32, f32), f32);
 
 /// The player's own slots, as container 0 numbers them: result and crafting 0..5, armour 5..9,
 /// inventory 9..36, hotbar 36..45, off hand 45.
@@ -172,6 +193,11 @@ pub struct Menu {
     /// Numbers the server sends along: how far a furnace is, what enchanting costs.
     pub data: [i32; 12],
     pub state_of: station::State,
+    /// Whose screen it is: the animal's number and kind.
+    mount: (i32, String),
+    /// The enchanting table's book, and what lay there last.
+    tome: Tome,
+    lay: Slot,
 }
 
 impl Menu {
@@ -185,7 +211,7 @@ impl Menu {
         if kind == Kind::Crafter {
             places.push((134.0, 35.0));
         }
-        Menu { id, kind, state: 0, title, slots: vec![None; places.len()], places, size, picture, data: if kind == Kind::Loom || kind == Kind::Stonecutter { [-1; 12] } else { [0; 12] }, state_of: station::State::default() }
+        Menu { id, kind, state: 0, title, slots: vec![None; places.len()], places, size, picture, data: if kind == Kind::Loom || kind == Kind::Stonecutter { [-1; 12] } else { [0; 12] }, state_of: station::State::default(), mount: (0, String::new()), tome: Tome::new(i64::from(id)), lay: None }
     }
 
     pub fn station(&self) -> Option<Station> {
@@ -280,11 +306,16 @@ pub struct Screens {
     /// It was just opened: the cursor goes to its first recipe.
     enters: bool,
     started: Instant,
+    /// The thing chosen in the bundle in a slot, and what the server knows of that.
+    chosen: Option<(usize, i32)>,
+    told: Option<(usize, i32)>,
+    /// What is to be heard: its name, how loud, how high.
+    pub heard: Vec<(&'static str, f32, f32)>,
 }
 
 impl Screens {
     pub fn new(tabs: Vec<Tab>, items: Arc<Vec<Item>>, names: Arc<Vec<String>>) -> Screens {
-        Screens { own: Menu::new(0, Kind::Own, String::new()), other: None, showing_own: false, creative: None, last_tab: 0, carried: None, cursor: HOTBAR, tabs, items, cuts: Vec::new(), names, asks: None, from_creative: false, pointer: None, last: None, finger: None, book: Cookbook::default(), seeks: None, enters: false, started: Instant::now() }
+        Screens { own: Menu::new(0, Kind::Own, String::new()), other: None, showing_own: false, creative: None, last_tab: 0, carried: None, cursor: HOTBAR, tabs, items, cuts: Vec::new(), names, asks: None, from_creative: false, pointer: None, last: None, finger: None, book: Cookbook::default(), seeks: None, enters: false, started: Instant::now(), chosen: None, told: None, heard: Vec::new() }
     }
 
     /// Forgets everything (a connection is over).
@@ -329,7 +360,7 @@ impl Screens {
                         *s = slot(&p.item);
                     }
                     if m.kind == Kind::Anvil && p.slot == 0 {
-                        let names = Names { items: &self.names, uses: &self.items, words, enchantments: &[], effects: &[], attributes: &[], level: 0, creative: false };
+                        let names = Names { items: &self.names, uses: &self.items, words, enchantments: &[], effects: &[], attributes: &[], level: 0, creative: false, maps: &RefCell::default() };
                         m.state_of.name = slot(&p.item).map(|s| names.plain_name(&s)).unwrap_or_default();
                     }
                 }
@@ -359,7 +390,13 @@ impl Screens {
             play::Clientbound::UpdateRecipes(p) => self.cuts = station::cuts(p),
             play::Clientbound::MerchantOffers(p) => {
                 if let Some(m) = self.other.as_mut().filter(|m| m.id == p.container) {
-                    (m.state_of.offers, m.state_of.level) = (p.offers, p.level);
+                    let s = &mut m.state_of;
+                    (s.offers, s.level, s.xp, s.learns) = (p.offers, p.level, p.xp, p.show_progress);
+                    if s.learns && (1..=5).contains(&s.level) && !s.named {
+                        let level = words.get(&format!("merchant.level.{}", s.level)).cloned().unwrap_or_default();
+                        s.named = true;
+                        m.title = format!("{} - {level}", m.title);
+                    }
                     // Straight to the offers: that is what one is here for.
                     self.cursor = m.places.len();
                 }
@@ -368,6 +405,7 @@ impl Screens {
                 self.other = Some(Menu::new(p.container, Kind::Mount(p.columns.clamp(0, 5) as usize), "Horse".into()));
                 self.share(true);
                 (self.cursor, self.showing_own, self.creative) = (0, false, None);
+                (self.chosen, self.told) = (None, None);
             }
             play::Clientbound::SetCursorItem(p) if self.creative.is_none() => self.carried = slot(&p.item),
             play::Clientbound::OpenScreen(p) => {
@@ -377,6 +415,7 @@ impl Screens {
                 self.cursor = 0;
                 self.showing_own = false;
                 self.creative = None;
+                (self.chosen, self.told) = (None, None);
             }
             play::Clientbound::ContainerClose(_) => {
                 self.other = None;
@@ -397,6 +436,70 @@ impl Screens {
                 if own { b.clone_from(a) } else { a.clone_from(b) }
             }
         }
+    }
+
+    /// Whose screen it is that just opened: the animal, its kind and its name.
+    pub fn mounted(&mut self, id: i32, kind: &str, name: String) {
+        let Some(m) = self.other.as_mut().filter(|m| matches!(m.kind, Kind::Mount(_))) else { return };
+        m.mount = (id, kind.into());
+        m.title = name;
+        if kind.contains("nautilus") {
+            m.picture = "container/nautilus";
+        }
+        // HorseInventoryScreen and NautilusInventoryScreen: which of the two slots there are.
+        let saddle = !kind.contains("llama");
+        let armor = matches!(kind, "horse" | "zombie_horse") || kind.contains("llama") || kind.contains("nautilus");
+        for (i, _) in [saddle, armor].into_iter().enumerate().filter(|a| !a.1) {
+            m.places[i] = (-5000.0, 0.0);
+        }
+        self.cursor = usize::from(!saddle);
+        if !saddle && !armor {
+            self.cursor = 2;
+        }
+    }
+
+    /// Twenty times a second.
+    pub fn tick(&mut self) {
+        let Some(m) = self.other.as_mut().filter(|m| m.kind == Kind::Enchanting) else { return };
+        if m.lay != m.slots[0] {
+            m.lay.clone_from(&m.slots[0]);
+            m.tome.leaf();
+        }
+        m.tome.tick_screen(m.data[..3].iter().any(|c| *c != 0));
+    }
+
+    pub fn tome(&self) -> Option<&Tome> {
+        self.other.as_ref().map(|m| &m.tome)
+    }
+
+    /// The bundle under the cursor, if there is something in it to choose.
+    fn bundle_here(&self) -> Option<&Arc<Stack>> {
+        if self.creative.is_some() || self.carried.is_some() || !self.is_open() {
+            return None;
+        }
+        self.menu().slots.get(self.cursor)?.as_ref().filter(|s| bundle::shown(s) > 0)
+    }
+
+    /// Which of the things in the bundle in this slot is chosen; -1: none.
+    fn chosen_in(&self, slot: usize) -> i32 {
+        self.chosen.filter(|c| c.0 == slot).map_or(-1, |c| c.1)
+    }
+
+    /// Tells the server what is chosen in which bundle (BundleMouseActions).
+    fn choose(&mut self) -> Vec<play::Serverbound> {
+        if let Some((slot, i)) = self.chosen
+            && (slot != self.cursor || self.bundle_here().is_none_or(|s| i >= bundle::shown(s)))
+        {
+            self.chosen = None;
+        }
+        if self.chosen == self.told {
+            return Vec::new();
+        }
+        let say = |(slot, index): (usize, i32)| play::Serverbound::SelectBundleItem(play::SelectBundleItem { slot: slot as i32, index });
+        let left = self.told.filter(|t| self.chosen.is_none_or(|c| c.0 != t.0)).map(|t| say((t.0, -1)));
+        let out = left.into_iter().chain(self.chosen.map(say)).collect();
+        self.told = self.chosen;
+        out
     }
 
     /// `held`: which of the hotbar's is in hand.
@@ -428,7 +531,7 @@ impl Screens {
 
     /// Closes what is open; the packet that tells the server so.
     pub fn close(&mut self) -> Option<play::Serverbound> {
-        self.carried = None;
+        (self.carried, self.chosen, self.told) = (None, None, None);
         (self.pointer, self.finger, self.last) = (None, None, None);
         if let Some(c) = self.creative.take() {
             self.last_tab = c.tab;
@@ -462,13 +565,14 @@ impl Screens {
 
     /// Keeps the recipe book up with the slots; what to tell the server.
     pub fn read(&mut self, names: &Names) -> Vec<play::Serverbound> {
-        let Some(of) = self.book_open() else { return Vec::new() };
+        let mut told = self.choose();
+        let Some(of) = self.book_open() else { return told };
         let m = self.other.as_ref().unwrap_or(&self.own);
         // What is in the grid counts too, but not what comes out.
         let (own, grid) = (&self.own.slots[9..45], (of.grid.0 * of.grid.1) as usize);
         let from = if of.book == 0 { 1 } else { 0 };
         let slots: Vec<Slot> = own.iter().chain(&m.slots[from..from + grid]).cloned().collect();
-        let told = self.book.look(of, &slots, names);
+        told.extend(self.book.look(of, &slots, names));
         if std::mem::take(&mut self.enters)
             && let Some(i) = self.book.buttons(of).iter().position(|b| b.act == Act::Book(Leaf::Recipe(0)))
         {
@@ -507,6 +611,12 @@ impl Screens {
 
     /// Moves a list by rows, where there is one that goes on; false if not.
     pub fn roll(&mut self, by: i32) -> bool {
+        if let Some(n) = self.bundle_here().map(|s| bundle::shown(s)) {
+            // ScrollWheelHandler.getNextScrollWheelSelection.
+            let to = (self.chosen_in(self.cursor) + by).max(-1).rem_euclid(n);
+            self.chosen = Some((self.cursor, to));
+            return true;
+        }
         if self.book_open().is_some() {
             return self.book.turn_page(by);
         }
@@ -797,7 +907,12 @@ impl Screens {
                 Input::Pickup { half: false }
             }
             Click::Half => Input::Pickup { half: true },
-            Click::Quick => Input::QuickMove,
+            Click::Quick => {
+                self.chosen = None;
+                let mut sent = self.choose();
+                sent.extend(self.click_at(at as i32, Input::QuickMove));
+                return sent;
+            }
             Click::Drop if self.carried.is_some() => return self.click_at(OUTSIDE, Input::Pickup { half: false }),
             Click::Drop => Input::Throw { all: false },
         };
@@ -811,13 +926,33 @@ impl Screens {
         }
         let items = self.items.clone();
         let own = self.other.is_none();
+        let chosen = self.chosen_in(at as usize);
         let m = self.other.as_mut().unwrap_or(&mut self.own);
-        let mut c = Clicks { kind: m.kind, first: m.kind.layout().2.len(), slots: &mut m.slots, carried: &mut self.carried, items: &items, changed: Vec::new() };
+        let mut sent = Vec::new();
+        // CrafterScreen.slotClicked: an empty slot is shut, and a shut one opened.
+        if m.kind == Kind::Crafter && (0..9).contains(&at) && m.slots[at as usize].is_none() && matches!(input, Input::Pickup { .. }) {
+            let shut = m.data[at as usize] == 1;
+            if shut || self.carried.is_none() {
+                m.data[at as usize] = i32::from(!shut);
+                self.heard.push(("ui.button.click", 0.4, if shut { 1.0 } else { 0.75 }));
+                sent.push(play::Serverbound::ContainerSlotStateChanged(play::ContainerSlotStateChanged { slot: at, container: m.id, enabled: shut }));
+            }
+        }
+        let shut = if m.kind == Kind::Crafter { (0..9).fold(0, |s, i| s | u16::from(m.data[i] == 1) << i) } else { 0 };
+        let mut c = Clicks { kind: m.kind, first: m.kind.layout().2.len(), slots: &mut m.slots, carried: &mut self.carried, items: &items, chosen, shut, changed: Vec::new(), heard: None };
         if (0..c.first as i32).contains(&at) {
             self.book.settle();
         }
         c.click(at, input, false);
         let changed = c.changed;
+        if let Some(name) = c.heard {
+            let fails = name.ends_with("fail");
+            self.heard.push((name, if fails { 1.0 } else { 0.8 }, if fails { 1.0 } else { 0.8 + (self.started.elapsed().subsec_micros() % 400) as f32 / 1000.0 }));
+        }
+        // Taking something out, or taking the bundle, undoes the choice there too.
+        if matches!(input, Input::Pickup { .. }) && changed.contains(&(at as usize)) {
+            (self.chosen, self.told) = (None, None);
+        }
         let (input, button) = input.wire();
         let p = play::ContainerClick {
             container: m.id,
@@ -829,7 +964,8 @@ impl Screens {
             carried: clicks::hashed(&self.carried),
         };
         self.share(own);
-        vec![play::Serverbound::ContainerClick(p)]
+        sent.push(play::Serverbound::ContainerClick(p));
+        sent
     }
 
     /// A finger is down on the screen.
@@ -861,7 +997,10 @@ impl Screens {
                 Some(c) => self.own.slots[HOTBAR + c.at - 45].is_some(),
                 None => self.menu().slots.get(self.cursor).is_some_and(|s| s.is_some()),
             };
-            if there {
+            if let Some(s) = self.bundle_here() {
+                out.extend([("A", "Take"), ("Y", "Take Out"), ("R-Stick", "Choose"), ("X", "Quick Move"), ("ZL", "Drop")]);
+                let _ = s;
+            } else if there {
                 let half = if self.creative.is_some() { "Take One" } else { "Take Half" };
                 out.extend([("A", "Take"), ("Y", half), ("X", if self.creative.is_some() { "To Hotbar" } else { "Quick Move" }), ("ZL", "Drop")]);
             }
@@ -882,14 +1021,57 @@ impl Screens {
         out
     }
 
-    /// Where the player's own picture goes in the inventory screen (middle of the feet, and how tall).
-    pub fn doll(&self, zoom: f32) -> Option<(f32, f32, f32)> {
-        if self.creative.is_none() && self.other.is_none() {
-            let (x, y) = self.corner_of(&self.own);
-            let out = |v: f32, all: f32| all / 2.0 + (v - all / 2.0) * zoom;
-            return Some((out(x + 51.0, WIDTH), out(y + 75.0, HEIGHT), 60.0 * zoom));
+    /// The player's own slots are what shows.
+    pub fn shows_own(&self) -> bool {
+        self.creative.is_none() && self.other.is_none()
+    }
+
+    /// What in this screen has depth (InventoryScreen, HorseInventoryScreen, SmithingScreen,
+    /// CartographyTableScreen, EnchantmentScreen).
+    pub fn figures(&self, zoom: f32, maps: &Maps) -> Vec<Shown> {
+        if self.creative.is_some() {
+            return Vec::new();
         }
-        None
+        let m = self.menu();
+        let (x, y) = self.corner_of(m);
+        let out = |(a, b): (f32, f32)| (WIDTH / 2.0 + (x + a - WIDTH / 2.0) * zoom, HEIGHT / 2.0 + (y + b - HEIGHT / 2.0) * zoom);
+        // Java's look at the mouse.
+        let to = self.pointer.unwrap_or_else(|| {
+            let s = self.spots().get(self.cursor).copied().unwrap_or_default();
+            (x + s[0] + s[2] / 2.0, y + s[1] + s[3] / 2.0)
+        });
+        let way = |(a, b): (f32, f32)| (x + a - to.0, y + b - to.1);
+        match m.kind {
+            Kind::Own => vec![(Figure::Me { to: way((50.5, 43.0)) }, out((50.5, 43.0)), 30.0 * zoom)],
+            Kind::Mount(_) if m.mount.0 != 0 => vec![(Figure::Mount { id: m.mount.0, to: way((52.0, 44.0)) }, out((52.0, 44.0)), 17.0 * zoom)],
+            Kind::Smithing => vec![(Figure::Stand(m.slots[3].as_deref().map(crate::look::of)), out((141.0, 50.0)), 25.0 * zoom)],
+            Kind::Enchanting => vec![(Figure::Tome, out((33.0, 31.0)), 40.0 * zoom)],
+            Kind::Cartography => {
+                let (Some(id), kind) = self.charts(m) else { return Vec::new() };
+                if maps.about(id).is_none() {
+                    return Vec::new();
+                }
+                let map = |at, size: f32, sheet| (Figure::Map { id, sheet }, out(at), size * zoom);
+                match kind {
+                    "paper" if !self.chart_fails(m, maps) => vec![map((85.0, 31.0), 0.226, None)],
+                    "map" => vec![map((86.0, 16.0), 0.34, None), map((70.0, 32.0), 0.34, Some((-3.0 / 0.34, -3.0 / 0.34)))],
+                    _ => vec![map((71.0, 17.0), 0.45, None)],
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The cartography table's map, and what is done to it.
+    fn charts(&self, m: &Menu) -> (Option<i32>, &str) {
+        let id = m.slots[0].as_ref().and_then(|s| if let Some(Component::Int(n)) = s.component(component::MAP_ID) { Some(*n) } else { None });
+        (id, m.slots[1].as_ref().and_then(|s| self.items.get(s.item as usize)).map_or("", |i| i.key.as_str()))
+    }
+
+    /// What can't be done to a map: one that is locked stays as it is, the biggest gets no bigger.
+    fn chart_fails(&self, m: &Menu, maps: &Maps) -> bool {
+        let (id, kind) = self.charts(m);
+        id.and_then(|id| maps.about(id)).is_some_and(|(scale, locked)| locked && matches!(kind, "paper" | "glass_pane") || kind == "paper" && scale >= 4)
     }
 
     /// How much bigger a screen is drawn where it has the GamePad to itself: three dots for each of its
@@ -912,7 +1094,11 @@ impl Screens {
             }
         });
         if focus && hints {
-            c.hints(&self.hints());
+            if self.book_open().is_some() {
+                c.hints_row(&self.hints());
+            } else {
+                c.hints(&self.hints());
+            }
         }
     }
 
@@ -927,7 +1113,7 @@ impl Screens {
             }
             _ => c.sprite(m.picture, x, y),
         }
-        self.draw_extras(m, c, x, y);
+        self.draw_extras(m, c, names, x, y);
         let here = self.cursor.checked_sub(m.places.len()).filter(|_| focus);
         if let Some(of) = self.book_here() {
             self.book.draw(of, c, names, x, y, here);
@@ -937,7 +1123,12 @@ impl Screens {
             if n > 0 {
                 c.part("container/horse/chest_slots", 0.0, 0.0, n as f32 * 18.0, 54.0, x + 79.0, y + 17.0);
             }
-            for (i, name) in ["container/slot/saddle", "container/slot/horse_armor"].iter().enumerate() {
+            let armor = match m.mount.1.as_str() {
+                k if k.contains("llama") => "container/slot/llama_armor",
+                k if k.contains("nautilus") => "container/slot/nautilus_armor_inventory",
+                _ => "container/slot/horse_armor",
+            };
+            for (i, name) in ["container/slot/saddle", armor].iter().enumerate().filter(|(i, _)| m.places[*i].0 > 0.0) {
                 c.sprite("container/slot", x + 7.0, y + 17.0 + i as f32 * 18.0);
                 if m.slots[i].is_none() {
                     c.sprite(name, x + 8.0, y + 18.0 + i as f32 * 18.0);
@@ -950,7 +1141,9 @@ impl Screens {
                 c.sprite("container/slot_highlight_back", x + sx - 4.0, y + sy - 4.0);
             }
             match s {
-                Some(s) => c.item(seen(s), x + sx, y + sy),
+                Some(s) => self.draw_item(c, names, i, s, x + sx, y + sy),
+                None if m.kind == Kind::Crafter && i < 9 && m.data[i] == 1 => c.sprite("container/crafter/disabled_slot", x + sx - 1.0, y + sy - 1.0),
+                None if m.kind == Kind::Smithing && i < 3 => self.draw_smithing(c, m, i, x + sx, y + sy),
                 None if m.kind == Kind::Own => {
                     let empty = match i {
                         5 => "container/slot/helmet",
@@ -971,9 +1164,6 @@ impl Screens {
                         (Kind::Loom, 0) => "banner",
                         (Kind::Loom, 1) => "dye",
                         (Kind::Loom, 2) => "banner_pattern",
-                        (Kind::Smithing, 0) => "smithing_template_netherite_upgrade",
-                        (Kind::Smithing, 1) => "chestplate",
-                        (Kind::Smithing, 2) => "ingot",
                         _ => "",
                     };
                     if !empty.is_empty() {
@@ -1000,11 +1190,13 @@ impl Screens {
         let across = |c: &Canvas, t: &str| ((m.size.0 - c.width(t)) / 2.0).floor();
         let (tx, ty) = match m.kind {
             Kind::Own => (97.0, 8.0),
-            Kind::Grid | Kind::Furnace(_) | Kind::Brewing => (across(c, &m.title), 6.0),
+            Kind::Grid | Kind::Crafter | Kind::Furnace(_) | Kind::Brewing => (across(c, &m.title), 6.0),
+            Kind::Loom | Kind::Cartography => (8.0, 4.0),
+            Kind::Stonecutter => (8.0, 5.0),
             Kind::Crafting => (29.0, 6.0),
             Kind::Anvil => (60.0, 6.0),
             Kind::Smithing => (44.0, 15.0),
-            Kind::Merchant => (136.0, 6.0),
+            Kind::Merchant => (187.0 - (c.width(&m.title) / 2.0).floor(), 6.0),
             _ => (8.0, 6.0),
         };
         if m.kind == Kind::Own {
@@ -1012,8 +1204,9 @@ impl Screens {
         } else if m.kind != Kind::Beacon {
             c.plain(&m.title, x + tx, y + ty, INK);
             let mine = m.places[m.places.len() - 36 - usize::from(m.kind == Kind::Crafter)];
-            c.plain("Inventory", x + mine.0, y + mine.1 - 12.0, INK);
+            c.plain("Inventory", x + mine.0 - if m.kind == Kind::Merchant { 1.0 } else { 0.0 }, y + mine.1 - 12.0, INK);
         }
+        c.before();
         // Held, though nobody points: it waits where it was touched.
         if !focus && self.finger.is_none() && self.carried.is_none() {
             return;
@@ -1033,6 +1226,10 @@ impl Screens {
                 if let (Act::Book(leaf), Some(of)) = (b.act, self.book_here()) {
                     c.tooltip(&self.book.about(of, leaf, names, self.now()), x + b.at[0] + 12.0, y + b.at[1] + 12.0);
                 }
+                if let (station::Act::Button(n), Kind::Enchanting) = (b.act, m.kind) {
+                    let (px, py) = self.pointer.unwrap_or((x + b.at[0] + 12.0, y + b.at[1] + 12.0));
+                    c.tooltip(&station::offer(m, n as usize, names), px, py);
+                }
                 if let station::Act::Power(e, _) = b.act {
                     let name = names.effects.get(e as usize).and_then(|n| names.words.get(&format!("effect.minecraft.{n}"))).cloned().unwrap_or_default();
                     c.tooltip(&[name], x + b.at[0] + 8.0, y + b.at[1] + 8.0);
@@ -1040,7 +1237,56 @@ impl Screens {
             }
             return;
         };
-        self.pointer(c, names, m.slots.get(self.cursor).and_then(|s| s.as_deref()), x + sx, y + sy);
+        let under = m.slots.get(self.cursor).and_then(|s| s.as_deref());
+        if under.is_none() && self.carried.is_none() {
+            let word = |key: &str| names.words.get(key).cloned().unwrap_or_default();
+            let template = |part: &str| {
+                let key = self.items.get(m.slots[0].as_ref()?.item as usize)?.key.strip_suffix("_smithing_template")?;
+                Some(word(&format!("item.minecraft.smithing_template.{}.{part}_slot_description", if key == "netherite_upgrade" { key } else { "armor_trim" })))
+            };
+            let about = match (m.kind, self.cursor) {
+                (Kind::Crafter, 0..9) if m.data[self.cursor] != 1 => Some(word("gui.togglable_slot")),
+                (Kind::Smithing, 0) => Some(word("container.upgrade.missing_template_tooltip")),
+                (Kind::Smithing, 1) => template("base"),
+                (Kind::Smithing, 2) => template("additions"),
+                _ => None,
+            };
+            if let Some(t) = about {
+                let (px, py) = self.pointer.unwrap_or((x + sx + 8.0, y + sy + 8.0));
+                let lines = c.wrap(&t, 115.0);
+                c.tooltip(&lines, px, py);
+            }
+        }
+        self.pointer(c, names, under, x + sx, y + sy);
+    }
+
+    /// What lies in a slot; a bundle something is chosen in is open, with that in it.
+    fn draw_item(&self, c: &mut Canvas, names: &Names, slot: usize, s: &Stack, x: f32, y: f32) {
+        let i = self.chosen_in(slot);
+        let Some(one) = usize::try_from(i).ok().and_then(|i| bundle::inside(s).get(i)) else { return c.item(seen(s), x, y) };
+        let key = names.uses.get(s.item as usize).map_or("bundle", |u| &u.key);
+        c.sprite(&format!("item/{key}_open_back"), x, y);
+        c.item(ui::Stack { count: 1, worn: 0, full: 0, ..seen(one) }, x, y);
+        c.sprite(&format!("item/{key}_open_front"), x, y);
+    }
+
+    /// CyclingSlotBackground: what belongs here, one after another.
+    fn draw_smithing(&self, c: &mut Canvas, m: &Menu, i: usize, x: f32, y: f32) {
+        let template = m.slots[0].as_ref().and_then(|s| self.items.get(s.item as usize)).map(|i| i.key.starts_with("netherite_upgrade"));
+        let list: &[&str] = match (i, template) {
+            (0, _) => &["smithing_template_armor_trim", "smithing_template_netherite_upgrade"],
+            (_, None) => return,
+            (1, Some(true)) => &["helmet", "sword", "chestplate", "pickaxe", "leggings", "axe", "boots", "hoe", "shovel", "nautilus_armor", "spear"],
+            (1, _) => &["helmet", "chestplate", "leggings", "boots"],
+            (_, Some(true)) => &["ingot"],
+            _ => &["ingot", "redstone_dust", "lapis_lazuli", "quartz", "diamond", "emerald", "amethyst_shard"],
+        };
+        let ticks = self.now() * 20.0;
+        let (n, into) = ((ticks / 30.0) as usize, ticks % 30.0);
+        let shows = if list.len() > 1 && n > 0 { (into / 4.0).min(1.0) } else { 1.0 };
+        for (n, a) in [(n + list.len() - 1, 1.0 - shows), (n, shows)].into_iter().filter(|a| a.1 > 0.0) {
+            c.sprite_color(&format!("container/slot/{}", list[n % list.len()]), x, y, [255, 255, 255, (a * 255.0) as u8]);
+        }
     }
 
     /// What is carried, at the cursor; or else the box about the item there.
@@ -1066,12 +1312,24 @@ impl Screens {
                     lines.insert(1 + i, format!("§9{}", t.title));
                 }
             }
+            if bundle::is(s) && !lines.is_empty() && self.creative.is_none() {
+                let chosen = self.chosen_in(self.cursor);
+                let (bx, by, w) = c.tooltip_with(&lines, Some(bundle::size(s, c, names)), x, y);
+                bundle::draw(s, chosen, c, names, bx, by, w);
+                // extractSelectedItemTooltip.
+                if let Some(one) = usize::try_from(chosen).ok().and_then(|i| bundle::inside(s).get(i)) {
+                    let name = names.name(one);
+                    let wide = c.width(&name);
+                    c.tooltip(&[name], bx + ((w - wide) / 2.0).floor() - 12.0, by - 15.0);
+                }
+                return;
+            }
             c.tooltip(&lines, x, y);
         }
     }
 
     /// Flames, arrows and offers.
-    fn draw_extras(&self, m: &Menu, c: &mut Canvas, x: f32, y: f32) {
+    fn draw_extras(&self, m: &Menu, c: &mut Canvas, names: &Names, x: f32, y: f32) {
         let d = &m.data;
         match m.kind {
             Kind::Furnace(name) => {
@@ -1097,11 +1355,42 @@ impl Screens {
                 if (m.slots[0].is_some() || m.slots[1].is_some()) && m.slots[2].is_none() {
                     c.sprite("container/anvil/error", x + 99.0, y + 45.0);
                 }
-                if d[0] > 0 && m.slots[2].is_some() {
-                    let t = format!("Enchantment Cost: {}", d[0]);
-                    let w = c.width(&t);
-                    c.rect(x + 168.0 - w - 2.0, y + 67.0, w + 4.0, 12.0, [0, 0, 0, 79]);
-                    c.text(&t, x + 168.0 - w, y + 69.0, [128, 255, 32, 255]);
+                let word = |key: &str, with: String| horizon_protocol::text::format_java(names.words.get(key).map_or("", |w| w), &[with]);
+                let (red, green) = ([255, 96, 96, 255], [128, 255, 32, 255]);
+                let line = match d[0] {
+                    ..=0 => None,
+                    40.. if !names.creative => Some((word("container.repair.expensive", String::new()), red)),
+                    _ if m.slots[2].is_none() => None,
+                    n => Some((word("container.repair.cost", n.to_string()), if names.creative || names.level >= n { green } else { red })),
+                };
+                if let Some((t, color)) = line {
+                    let from = x + 166.0 - c.width(&t);
+                    c.rect(from - 2.0, y + 67.0, x + 168.0 - from + 2.0, 12.0, [0, 0, 0, 79]);
+                    c.text(&t, from, y + 69.0, color);
+                }
+            }
+            Kind::Grindstone if (m.slots[0].is_some() || m.slots[1].is_some()) && m.slots[2].is_none() => c.sprite("container/grindstone/error", x + 92.0, y + 31.0),
+            Kind::Smithing if d[0] > 0 => c.sprite("container/smithing/error", x + 65.0, y + 46.0),
+            Kind::Crafter => c.sprite(if d[9] > 0 { "container/crafter/powered_redstone" } else { "container/crafter/unpowered_redstone" }, x + 97.0, y + 35.0),
+            Kind::Cartography => {
+                let maps = names.maps.borrow();
+                let fails = self.chart_fails(m, &maps);
+                if fails {
+                    c.sprite("container/cartography_table/error", x + 35.0, y + 31.0);
+                }
+                let (fx, fy) = (x + 67.0, y + 13.0);
+                match self.charts(m).1 {
+                    "paper" if !fails => c.sprite("container/cartography_table/scaled_map", fx, fy),
+                    "map" => {
+                        c.sprite("container/cartography_table/duplicated_map", fx + 16.0, fy);
+                        c.sprite("container/cartography_table/duplicated_map", fx, fy + 16.0);
+                    }
+                    kind => {
+                        c.sprite("container/cartography_table/map", fx, fy);
+                        if kind == "glass_pane" {
+                            c.sprite("container/cartography_table/locked", x + 118.0, y + 60.0);
+                        }
+                    }
                 }
             }
             _ => {}

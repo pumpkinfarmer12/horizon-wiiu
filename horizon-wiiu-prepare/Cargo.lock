@@ -107,6 +107,7 @@ dependencies = [
 name = "horizon-wiiu-prepare"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "glam",
  "horizon-core",
  "horizon-mobs",

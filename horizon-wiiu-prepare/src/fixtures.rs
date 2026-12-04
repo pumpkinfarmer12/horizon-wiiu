@@ -263,9 +263,7 @@ pub fn fixture(all: &Value, assets: &Path, name: &str, p: &serde_json::Map<Strin
             }
             "enchanting_table" => {
                 kind = TABLE;
-                for open in [0.0, 1.25] {
-                    models.extend(entities.posed(all, assets, "book#main", book, &book_pose(open, 0.0, 0.0), &format!("book{open}")));
-                }
+                models.extend(entities.model(all, assets, "book#main", book));
                 places[0] = M::moved(0.5, 0.75, 0.5);
             }
             "lectern" if prop("has_book") == "true" => {

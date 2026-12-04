@@ -28,6 +28,36 @@ pub struct Atlas {
     sprites: Vec<Sprite>,
     pub image: Vec<u8>,
     places: HashMap<String, [usize; 4]>,
+    /// Letters of the sprite "font/unifont": where in it, and how wide.
+    symbols: Vec<(char, [usize; 3])>,
+}
+
+/// What servers like to write that isn't in Java's own pictures of letters: punctuation, signs, arrows,
+/// mathematics, boxes, shapes, symbols, kana.
+const SYMBOLS: [std::ops::RangeInclusive<u32>; 5] = [0x2010..=0x205E, 0x2070..=0x27BF, 0x2900..=0x297F, 0x2B00..=0x2BFF, 0x3001..=0x30FF];
+
+/// The only file in a zip that ends so.
+fn unzipped(path: &Path, end: &str) -> Option<Vec<u8>> {
+    let zip = fs::read(path).ok()?;
+    let n = |at: usize, long: usize| (0..long).rev().try_fold(0, |n, i| Some(n << 8 | *zip.get(at + i)? as usize));
+    let directory = zip.windows(4).rposition(|w| w == b"PK\x05\x06")?;
+    let mut at = n(directory + 16, 4)?;
+    for _ in 0..n(directory + 10, 2)? {
+        let (packed, size, name) = (n(at + 20, 4)?, n(at + 24, 4)?, n(at + 28, 2)?);
+        if zip.get(at + 46..at + 46 + name)?.ends_with(end.as_bytes()) {
+            let from = n(at + 42, 4)?;
+            let data = from + 30 + n(from + 26, 2)? + n(from + 28, 2)?;
+            let data = zip.get(data..data + packed)?;
+            if n(at + 10, 2)? == 0 {
+                return Some(data.to_vec());
+            }
+            let mut out = Vec::with_capacity(size);
+            std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(data), &mut out).ok()?;
+            return Some(out);
+        }
+        at += 46 + name + n(at + 30, 2)? + n(at + 32, 2)?;
+    }
+    None
 }
 
 /// Every PNG under a folder, with its name from there.
@@ -142,11 +172,47 @@ impl Atlas {
         for (name, path) in pngs(&t.join("map")) {
             a.add(format!("map/{name}"), &path, None);
         }
-        for name in ["ascii", "accented", "nonlatin_european"] {
+        for name in ["ascii", "accented", "nonlatin_european", "ascii_sga"] {
             a.add(format!("font/{name}"), &t.join(format!("font/{name}.png")), None);
         }
+        a.unifont(&assets.join("font/unifont.zip"));
         a.sprites.push(Sprite { name: "white".into(), w: 4, h: 4, px: vec![255; 64], border: [0; 4], stretch: true });
         a
+    }
+
+    /// UnihexProvider: letters sixteen pixels high, drawn half as big.
+    fn unifont(&mut self, path: &Path) {
+        let Some(hex) = unzipped(path, ".hex") else {
+            println!("no letters in {}", path.display());
+            return;
+        };
+        let letters: Vec<(char, Vec<u32>)> = String::from_utf8_lossy(&hex)
+            .lines()
+            .filter_map(|l| {
+                let (code, rows) = l.split_once(':')?;
+                let code = u32::from_str_radix(code, 16).ok().filter(|c| SYMBOLS.iter().any(|s| s.contains(c)))?;
+                let each = rows.len() / 16;
+                // Every row as sixteen pixels, the first one highest.
+                let rows = (0..16).map(|i| Some(u32::from_str_radix(rows.get(i * each..(i + 1) * each)?, 16).ok()? << (16 - each * 4))).collect::<Option<_>>()?;
+                (each <= 4).then_some((char::from_u32(code)?, rows))
+            })
+            .collect();
+        const ACROSS: usize = 96;
+        let (w, h) = (ACROSS * 17, letters.len().div_ceil(ACROSS) * 17);
+        let mut px = vec![0; w * h * 4];
+        for (n, (letter, rows)) in letters.iter().enumerate() {
+            let all = rows.iter().fold(0, |a, r| a | r);
+            // Kana stand in squares; others are as wide as they are.
+            let (left, right) = if all == 0 || *letter as u32 >= 0x3001 { (0, 15) } else { (all.leading_zeros() as usize - 16, 15 - all.trailing_zeros() as usize) };
+            let (x, y) = (n % ACROSS * 17, n / ACROSS * 17);
+            for (j, row) in rows.iter().enumerate() {
+                for i in (0..16).filter(|i| row >> (15 - i) & 1 == 1) {
+                    px[((y + j) * w + x + i) * 4..][..4].fill(255);
+                }
+            }
+            self.symbols.push((*letter, [x + left, y, right - left + 1]));
+        }
+        self.sprites.push(Sprite { name: "font/unifont".into(), w, h, px, border: [0; 4], stretch: true });
     }
 
     /// Lays everything out, the items' icons last, and writes the tables: sprites (name, place,
@@ -198,8 +264,10 @@ impl Atlas {
     /// BitmapProvider: which character is where, how tall it stands and how far it moves on.
     fn glyphs(&self, assets: &Path, pack: &mut Vec<u8>) {
         let providers = read_json(&assets.join("font/include/default.json")).expect("the default font");
+        // The enchanting table's letters go by numbers of their own.
+        let runes = read_json(&assets.join("font/alt.json")).expect("the other font");
         let mut seen: HashMap<char, Vec<u8>> = HashMap::new();
-        for p in providers["providers"].as_array().unwrap() {
+        for p in providers["providers"].as_array().unwrap().iter().chain(runes["providers"].as_array().unwrap()) {
             let Some(file) = p["file"].as_str() else { continue };
             let name = format!("font/{}", strip(file).trim_start_matches("font/").trim_end_matches(".png"));
             let Some(&[px, py, w, h]) = self.places.get(&name) else { continue };
@@ -209,6 +277,7 @@ impl Atlas {
             let ascent = p["ascent"].as_i64().unwrap() as i8;
             for (r, row) in rows.iter().enumerate() {
                 for (c, &letter) in row.iter().enumerate() {
+                    let letter = if letter > '\0' && name.ends_with("_sga") { char::from_u32(0xE000 + letter as u32).unwrap() } else { letter };
                     if letter == '\0' || seen.contains_key(&letter) {
                         continue;
                     }
@@ -224,6 +293,15 @@ impl Atlas {
                     seen.insert(letter, g);
                 }
             }
+        }
+        for (letter, [x, y, w]) in &self.symbols {
+            let [px, py, ..] = self.places["font/unifont"];
+            let mut g = (*letter as u32).to_be_bytes().to_vec();
+            for v in [px + x, py + y] {
+                g.extend_from_slice(&(v as u16).to_be_bytes());
+            }
+            g.extend_from_slice(&[*w as u8, 16, 8, 7, (w / 2 + 1) as u8]);
+            seen.entry(*letter).or_insert(g);
         }
         let mut all: Vec<(char, Vec<u8>)> = seen.into_iter().collect();
         all.sort();

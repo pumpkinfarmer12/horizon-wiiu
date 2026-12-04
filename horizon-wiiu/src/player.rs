@@ -104,6 +104,8 @@ pub struct Who {
     fall: f64,
     /// The world's border, if it is in the way.
     border: Option<[f64; 4]>,
+    /// Still lava, if it carries them.
+    strides: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -188,6 +190,11 @@ pub fn colliders(region: &Aabb, who: &Who, world: &World, blocks: &Blocks) -> Ve
                     continue;
                 }
                 let at = [x, y, z].map(f64::from);
+                // LiquidBlock.getCollisionShape: what can stand on it does.
+                if who.strides == Some(state) && who.feet > at[1] + 0.5 - f64::from(1.0e-5f32) && !lava(world.state(x, y + 1, z), blocks) {
+                    out.push(Aabb { min: at, max: [at[0] + 1.0, at[1] + 0.5, at[2] + 1.0] });
+                    continue;
+                }
                 let p = blocks.get(state);
                 let mut put = |b: [f64; 6]| out.push(Aabb { min: std::array::from_fn(|i| at[i] + b[i]), max: std::array::from_fn(|i| at[i] + b[i + 3]) });
                 let above = |top: f64| who.feet > top - f64::from(1.0e-5f32);
@@ -217,6 +224,11 @@ pub fn colliders(region: &Aabb, who: &Who, world: &World, blocks: &Blocks) -> Ve
         }
     }
     out
+}
+
+/// Lava, as against water: it shines.
+fn lava(state: Option<u16>, blocks: &Blocks) -> bool {
+    state.is_some_and(|s| blocks.get(s).liquid && blocks.get(s).emission == 15)
 }
 
 pub struct Player {
@@ -275,6 +287,8 @@ pub struct Player {
     pub width: f64,
     pub height: f64,
     pub step: f64,
+    /// Still lava's number, for a strider.
+    pub strides: Option<u16>,
 }
 
 impl Player {
@@ -317,6 +331,7 @@ impl Player {
             width: WIDTH,
             height: HEIGHT,
             step: STEP,
+            strides: None,
         }
     }
 
@@ -337,7 +352,7 @@ impl Player {
         // WorldBorder.isInsideCloseToBorder: one who is outside may walk back in.
         let ([x0, z0, x1, z1], [x, _, z]) = (self.border, self.pos);
         let border = (-1.0..2.0).contains(&(x - x0).min(x1 - x).min(z - z0).min(z1 - z)).then_some(self.border);
-        Who { feet: self.pos[1], sneaking: self.sneaking, light: self.gifts.light_boots, fall: self.fall, border }
+        Who { feet: self.pos[1], sneaking: self.sneaking, light: self.gifts.light_boots, fall: self.fall, border, strides: self.strides }
     }
 
     fn gravity(&self) -> f64 {
@@ -512,12 +527,8 @@ impl Player {
         }
         // Entity.getBlockSpeedFactor: soul sand, honey.
         if !self.flying && !self.gliding {
-            let here = world.state(self.pos[0].floor() as i32, self.pos[1].floor() as i32, self.pos[2].floor() as i32).unwrap_or(0);
-            let mut slow = blocks.get(here).speed_factor;
-            if slow == 1.0 && !blocks.get(here).liquid {
-                slow = blocks.get(self.under(0.500_001, world)).speed_factor;
-            }
-            let slow = f64::from(slow) + self.gifts.on_ground * (1.0 - f64::from(slow));
+            let slow = self.speed_factor(world, blocks);
+            let slow = slow + self.gifts.on_ground * (1.0 - slow);
             self.vel[0] *= slow;
             self.vel[2] *= slow;
         }
@@ -728,6 +739,72 @@ impl Player {
             self.hop = self.on_ground && !self.sneaking && (input.forward != 0.0 || input.strafe != 0.0) && self.steps_up(before, m, world, blocks);
         }
         self.pace = f64::from(self.walk_speed) * if self.sprinting { f64::from(1.3f32) } else { 1.0 };
+        // Strider.floatStrider.
+        if self.strides.is_some() && self.lava > 0.0 {
+            let [x, y, z] = self.pos.map(|v| v.floor() as i32);
+            if self.pos[1] > f64::from(y) + 0.5 - f64::from(1.0e-5f32) && !lava(world.state(x, y + 1, z), blocks) {
+                self.on_ground = true;
+            } else {
+                self.vel = [self.vel[0] * 0.5, self.vel[1] * 0.5 + 0.05, self.vel[2] * 0.5];
+            }
+        }
+    }
+
+    /// LivingEntity.floatInLiquidWhileRidden.
+    pub fn float(&mut self) {
+        if self.wet > 0.4 {
+            self.vel[1] += f64::from(0.04f32);
+        }
+    }
+
+    /// Whether it is in water now; its currents push.
+    pub fn wets(&mut self, world: &World, blocks: &Blocks, models: &Models) -> bool {
+        self.fluids(world, blocks, models);
+        self.in_water = self.wet > 0.0;
+        self.in_water
+    }
+
+    /// LivingEntity.travelFlying: any way it wants, then a little slower.
+    pub fn drift(&mut self, way: [f64; 3], speed: f64, slow: f64, world: &World, blocks: &Blocks) {
+        self.previous = self.pos;
+        if !world.loaded(self.pos[0].floor() as i32, self.pos[2].floor() as i32) {
+            return;
+        }
+        for v in &mut self.vel {
+            if v.abs() < 0.003 {
+                *v = 0.0;
+            }
+        }
+        let l = way.iter().map(|v| v * v).sum::<f64>();
+        if l >= 1.0e-7 {
+            let [x, y, z] = way.map(|v| v / l.sqrt().max(1.0) * speed);
+            let (s, c) = f64::from(self.yaw).to_radians().sin_cos();
+            self.vel = [self.vel[0] + x * c - z * s, self.vel[1] + y, self.vel[2] + z * c + x * s];
+        }
+        let v = self.vel;
+        self.move_by(v, world, blocks);
+        self.vel = self.vel.map(|v| v * slow);
+        self.fall = 0.0;
+    }
+
+    /// Whether there is room that much higher.
+    pub fn fits(&self, up: f64, world: &World, blocks: &Blocks) -> bool {
+        let there = self.bounds().moved([0.0, up, 0.0]);
+        !colliders(&there, &self.who(), world, blocks).iter().any(|b| (0..3).all(|i| b.min[i] + EPSILON < there.max[i] && b.max[i] - EPSILON > there.min[i]))
+    }
+
+    /// Entity.getBlockJumpFactor: honey holds back.
+    pub fn jump_factor(&self, world: &World, blocks: &Blocks) -> f64 {
+        let [x, y, z] = self.pos.map(|v| v.floor() as i32);
+        let factor = blocks.get(world.state(x, y, z).unwrap_or(0)).jump_factor;
+        f64::from(if factor == 1.0 { blocks.get(self.under(0.500_001, world)).jump_factor } else { factor })
+    }
+
+    /// Entity.getBlockSpeedFactor: soul sand, honey.
+    pub fn speed_factor(&self, world: &World, blocks: &Blocks) -> f64 {
+        let [x, y, z] = self.pos.map(|v| v.floor() as i32);
+        let here = blocks.get(world.state(x, y, z).unwrap_or(0));
+        f64::from(if here.speed_factor == 1.0 && !here.liquid { blocks.get(self.under(0.500_001, world)).speed_factor } else { here.speed_factor })
     }
 
     /// LocalPlayer.aiStep: when a sprint begins and ends.
@@ -756,12 +833,7 @@ impl Player {
             self.vel[1] += f64::from(0.04f32);
         } else if (self.on_ground || wet) && self.jump_delay == 0 {
             // LivingEntity.jumpFromGround; the block underfoot may hold it back (honey).
-            let here = world.state(self.pos[0].floor() as i32, self.pos[1].floor() as i32, self.pos[2].floor() as i32).unwrap_or(0);
-            let mut factor = blocks.get(here).jump_factor;
-            if factor == 1.0 {
-                factor = blocks.get(self.under(0.500_001, world)).jump_factor;
-            }
-            let power = f64::from((self.gifts.jump * f64::from(factor) + self.gifts.lift) as f32);
+            let power = f64::from((self.gifts.jump * self.jump_factor(world, blocks) + self.gifts.lift) as f32);
             if power > 1.0e-5 {
                 self.vel[1] = self.vel[1].max(power);
                 if self.sprinting {
@@ -783,7 +855,7 @@ impl Player {
                 self.vel[1] += (up - self.vel[1]) * if up < -0.2 { 0.085 } else { 0.06 };
             }
         }
-        if !self.flying && !self.no_clip && (self.in_water || self.lava > 0.0) {
+        if !self.flying && !self.no_clip && (self.in_water || self.lava > 0.0 && self.strides.is_none()) {
             self.travel_in_fluid(input, world, blocks);
             return;
         }
@@ -803,6 +875,9 @@ impl Player {
             f64::from(self.fly_speed) * if self.sprinting { 2.0 } else { 1.0 }
         } else if self.sprinting {
             f64::from(0.025_999_999f32)
+        } else if self.width != WIDTH {
+            // LivingEntity.getFlyingSpeed, of something ridden.
+            self.pace * 0.1
         } else {
             0.02
         };

@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 serde_json = "1.0.151"
 png = "=0.18.1"
+# For the zip Java keeps its unicode letters in.
+flate2 = "1"
 # NBT, for the cached collision shapes.
 horizon-core = { path = "../vendor/horizon/crates/horizon-core" }
 # How models are posed: names of parts, and the test that poses them all.

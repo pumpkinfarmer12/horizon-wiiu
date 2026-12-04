@@ -2,9 +2,12 @@
 //! the beacon's powers, enchanting's offers, the anvil's name. All are buttons the cursor can be on.
 
 use horizon_protocol::packets::play::{self, NetOffer, Serverbound};
+use horizon_protocol::item::Stack;
+use horizon_protocol::text::format_java;
 use horizon_protocol::packets::recipes::{HolderSet, SlotDisplay, UpdateRecipes};
 
 use crate::cookbook::Leaf;
+use crate::math::Random;
 use crate::pack::Item;
 use crate::screen::{Menu, Names, seen};
 use crate::ui::{Canvas, INK, WHITE};
@@ -57,7 +60,12 @@ pub enum Pressed {
 #[derive(Default)]
 pub struct State {
     pub offers: Vec<NetOffer>,
+    /// The villager's, with what it has learnt, if that shows.
     pub level: i32,
+    pub xp: i32,
+    pub learns: bool,
+    /// That is part of the title by now.
+    pub named: bool,
     pub chosen: usize,
     /// The first row shown.
     pub row: usize,
@@ -191,6 +199,44 @@ pub fn press(m: &mut Menu, act: Act) -> Pressed {
     }
 }
 
+/// EnchantmentNames' words.
+const RUNES: [&str; 62] = [
+    "the", "elder", "scrolls", "klaatu", "berata", "niktu", "xyzzy", "bless", "curse", "light", "darkness", "fire", "air", "earth", "water", "hot", "dry", "cold", "wet", "ignite", "snuff", "embiggen",
+    "twist", "shorten", "stretch", "fiddle", "destroy", "imbue", "galvanize", "enchant", "free", "limited", "range", "of", "towards", "inside", "sphere", "cube", "self", "other", "ball", "mental",
+    "physical", "grow", "shrink", "demon", "elemental", "spirit", "animal", "creature", "beast", "humanoid", "undead", "fresh", "stale", "phnglui", "mglwnafh", "cthulhu", "rlyeh", "wgahnagl",
+    "fhtagn", "baguette",
+];
+
+fn runes(r: &mut Random) -> String {
+    let words: Vec<&str> = (0..r.below(2) + 3).map(|_| RUNES[r.below(62) as usize]).collect();
+    words.join(" ").chars().map(|c| if c == ' ' { c } else { char::from_u32(0xE000 + c as u32).unwrap_or(c) }).collect()
+}
+
+/// The box about an offer to enchant (EnchantmentScreen.extractRenderState).
+pub fn offer(m: &Menu, n: usize, names: &Names) -> Vec<String> {
+    let (cost, lapis) = (m.data[n], n as i32 + 1);
+    let Some(e) = usize::try_from(m.data[4 + n]).ok().and_then(|e| names.enchantments.get(e)).filter(|_| cost > 0) else { return Vec::new() };
+    let word = |key: &str, with: String| format_java(names.words.get(key).map_or(key, |w| w), &[with]);
+    let many = |key: &str, n: i32| word(&format!("container.enchant.{key}.{}", if n == 1 { "one" } else { "many" }), n.to_string());
+    let mut name = word(&format!("enchantment.{}", e.replace(':', ".")), String::new());
+    let level = m.data[7 + n];
+    if level != 1 || !crate::tooltip::only_once(e) {
+        name += &format!(" {}", word(&format!("enchantment.level.{level}"), String::new()));
+    }
+    let mut out = vec![word("container.enchant.clue", name)];
+    if !names.creative {
+        out.push(String::new());
+        if names.level < cost {
+            out.push(format!("§c{}", word("container.enchant.level.requirement", cost.to_string())));
+        } else {
+            let enough = m.slots[1].as_ref().map_or(0, |s| s.count) >= lapis;
+            out.push(format!("{}{}", if enough { "§7" } else { "§c" }, many("lapis", lapis)));
+            out.push(format!("§7{}", many("level", lapis)));
+        }
+    }
+    out
+}
+
 /// Draws the buttons; `here` is the one the cursor is on.
 pub fn draw(m: &Menu, c: &mut Canvas, names: &Names, cuts: &Cuts, effects: &[String], x: f32, y: f32, here: Option<usize>) {
     let Some(station) = m.station() else { return };
@@ -204,13 +250,43 @@ pub fn draw(m: &Menu, c: &mut Canvas, names: &Names, cuts: &Cuts, effects: &[Str
     let flags = if station == Station::Loom { patterns(m, names.uses) } else { Vec::new() };
     match station {
         Station::Stonecutter => c.sprite(&bar("stonecutter"), x + 119.0, y + 15.0 + along(41.0)),
-        Station::Loom => c.sprite(&bar("loom"), x + 119.0, y + 13.0 + along(41.0)),
+        Station::Loom => {
+            c.sprite(&bar("loom"), x + 119.0, y + 13.0 + along(41.0));
+            let layers = |s: &Stack| crate::look::get(crate::look::of(s)).map_or(Vec::new(), |l| l.patterns.clone());
+            if m.slots[0].as_ref().is_some_and(|s| layers(s).len() >= 6) {
+                c.sprite("container/loom/error", x + 138.0, y + 52.0);
+            }
+            // What it will be, as big as a banner is.
+            if let Some(s) = &m.slots[3] {
+                let ground = names.uses.get(s.item as usize).and_then(|u| crate::fixtures::dye_called(u.key.strip_suffix("_banner")?)).unwrap_or([255; 3]);
+                for (name, [r, g, b]) in std::iter::once(("base".to_string(), ground)).chain(layers(s)) {
+                    c.sprite_color(&format!("banner/{}", name.trim_start_matches("minecraft:")), x + 141.0, y + 8.0, [r, g, b, 255]);
+                }
+            }
+        }
         Station::Merchant => {
             if all > shown {
                 c.sprite(&bar("villager"), x + 94.0, y + 18.0 + along(113.0));
             }
             let w = c.width("Trades");
-            c.plain("Trades", x + 5.0 + ((99.0 - w) / 2.0).floor() - 5.0, y + 6.0, INK);
+            c.plain("Trades", x + 53.0 - (w / 2.0).floor(), y + 6.0, INK);
+            let s = &m.state_of;
+            if s.learns && s.level < 5 {
+                // MerchantScreen.extractProgressBar, VillagerData.NEXT_LEVEL_XP_THRESHOLDS.
+                let steps = [0, 10, 70, 150, 250];
+                let (bx, by) = (x + 136.0, y + 16.0);
+                c.sprite("container/villager/experience_bar_background", bx, by);
+                if s.level > 0 && s.xp >= steps[s.level as usize - 1] {
+                    let from = steps[s.level as usize - 1];
+                    let each = 102.0 / (steps[s.level as usize] - from) as f32;
+                    let done = (each * (s.xp - from) as f32).floor().min(102.0);
+                    c.part("container/villager/experience_bar_current", 0.0, 0.0, done, 5.0, bx, by);
+                    if let Some(o) = s.offers.get(s.chosen).filter(|_| m.slots[2].is_some()) {
+                        let more = (o.xp as f32 * each).floor().min(102.0 - done);
+                        c.part("container/villager/experience_bar_result", done, 0.0, more, 5.0, bx + done, by);
+                    }
+                }
+            }
         }
         Station::Beacon => {
             c.centred_at("Primary Power", x + 62.0, y + 10.0, [224, 224, 224, 255]);
@@ -224,6 +300,7 @@ pub fn draw(m: &Menu, c: &mut Canvas, names: &Names, cuts: &Cuts, effects: &[Str
         }
         _ => {}
     }
+    let mut random = None;
     for (i, b) in list.iter().enumerate() {
         let hot = here == Some(i);
         let [bx, by, w, h] = [x + b.at[0], y + b.at[1], b.at[2], b.at[3]];
@@ -252,9 +329,14 @@ pub fn draw(m: &Menu, c: &mut Canvas, names: &Names, cuts: &Cuts, effects: &[Str
                 let more = ((base * o.demand) as f32 * o.price_multiplier).floor().max(0.0) as i32;
                 let cost = (base + more + o.special_price).clamp(1, 64);
                 let at = by + 1.0;
-                c.item(icon(o.cost_a.item, cost), bx + 5.0, at);
-                if cost < base {
-                    c.sprite("container/villager/discount_strikethrough", bx + 5.0, at + 12.0);
+                if cost == base {
+                    c.item(icon(o.cost_a.item, cost), bx + 5.0, at);
+                } else {
+                    // What it was, struck out, and what it is.
+                    c.item_count(icon(o.cost_a.item, 1), bx + 5.0, at, Some(&base.to_string()));
+                    let t = cost.to_string();
+                    c.text(&t, bx + 19.0 + 17.0 - c.width(&t), at + 9.0, WHITE);
+                    c.sprite("container/villager/discount_strikethrough", bx + 12.0, at + 12.0);
                 }
                 if let Some(b) = &o.cost_b {
                     c.item(icon(b.item, b.count), bx + 35.0, at);
@@ -295,14 +377,22 @@ pub fn draw(m: &Menu, c: &mut Canvas, names: &Names, cuts: &Cuts, effects: &[Str
                 let look = if !able { "enchantment_slot_disabled" } else if hot { "enchantment_slot_highlighted" } else { "enchantment_slot" };
                 c.sprite(&format!("container/enchanting_table/{look}"), bx, by);
                 c.sprite(&format!("container/enchanting_table/level_{}{}", n + 1, if able { "" } else { "_disabled" }), bx + 1.0, by + 1.0);
-                // The hint: one of the enchantments it will be.
-                let clue = usize::try_from(m.data[4 + n as usize]).ok().and_then(|e| names.enchantments.get(e));
-                if let Some(e) = clue {
-                    let name = names.words.get(&format!("enchantment.{}", e.replace(':', "."))).cloned().unwrap_or_default();
-                    let text = format!("{name} . . . ?");
-                    c.plain(&text, bx + 20.0, by + 2.0, if able { [0x68, 0x5E, 0x4A, 255] } else { [0x34, 0x2F, 0x25, 255] });
-                }
+                // EnchantmentNames: words in letters nobody reads, the same ones for the same offers.
                 let t = cost.to_string();
+                let room = 86.0 - c.width(&t);
+                let mut words = random.take().unwrap_or_else(|| {
+                    let mut r = Random::new(i64::from(m.data[3]));
+                    (0..n).for_each(|_| drop(runes(&mut r)));
+                    r
+                });
+                let text = runes(&mut words);
+                random = Some(words);
+                let ink = if !able { [0x34, 0x2F, 0x25, 255] } else if hot { [255, 255, 128, 255] } else { [0x68, 0x5E, 0x4A, 255] };
+                let mut left = room;
+                let fits: String = text.chars().take_while(|l| { left -= c.width(l.encode_utf8(&mut [0; 4])); left >= 0.0 }).collect();
+                for (i, l) in c.wrap(&fits, room).iter().take(2).enumerate() {
+                    c.plain(l, bx + 20.0, by + 2.0 + i as f32 * 9.0, ink);
+                }
                 c.text(&t, bx + 106.0 - c.width(&t), by + 9.0, if able { [128, 255, 32, 255] } else { [64, 127, 16, 255] });
             }
             _ => {}

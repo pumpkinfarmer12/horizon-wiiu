@@ -51,6 +51,13 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fluid(pub u8);
 
+impl Models {
+    /// Still lava's state.
+    pub fn lava(&self) -> Option<u16> {
+        self.looks.iter().position(|l| l.fluid.is_some() && !l.fluid.is_water() && !l.fluid.falls() && l.fluid.0 >> 2 & 15 == 8).map(|i| i as u16)
+    }
+}
+
 impl Fluid {
     pub fn is_some(self) -> bool {
         self.0 != 0

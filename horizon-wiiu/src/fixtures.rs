@@ -13,6 +13,7 @@ use crate::pack::{Fixture, What};
 use crate::skins::Skin;
 use crate::text::{Words, rich};
 use crate::things;
+use crate::tome::Tome;
 use crate::world::Grid;
 
 /// How far they are drawn (BlockEntityRenderer.getViewDistance), and signs' texts.
@@ -30,6 +31,10 @@ const INKS: [u32; 16] = [0xFFFFFF, 0xFF681F, 0xFF00FF, 0x9AC0CD, 0xFFFF00, 0xBFF
 
 pub fn dye(n: usize) -> [u8; 3] {
     DYES[n & 15].1
+}
+
+pub fn dye_called(name: &str) -> Option<[u8; 3]> {
+    DYES.iter().find(|d| d.0 == name).map(|d| d.1)
 }
 
 #[derive(Clone, Default)]
@@ -69,6 +74,8 @@ pub struct Fixtures {
     /// By chunk and section: the places the mesher found.
     places: Grid<Vec<Found>>,
     events: HashMap<[i32; 3], Event>,
+    /// Enchanting tables' books, and up to when they have moved.
+    tomes: HashMap<[i32; 3], (Tome, i64)>,
 }
 
 fn string(t: Option<&Tag>) -> String {
@@ -130,6 +137,7 @@ impl Fixtures {
 
     pub fn forget(&mut self, x: i32, z: i32) {
         self.places.remove(x, z);
+        self.tomes.retain(|p, _| (p[0] >> 4, p[2] >> 4) != (x, z));
     }
 
     /// What the server says of one block, or of a whole new chunk's.
@@ -175,7 +183,7 @@ impl Fixtures {
         let frustum = Frustum::new(scene.view_proj);
         let eye = scene.air.eye;
         let mut beacons = Vec::new();
-        let Fixtures { says, places, events } = self;
+        let Fixtures { says, places, events, tomes } = self;
         // A few sections a frame, so they don't all come up at once.
         let mut turns = 3;
         for &[x, y, z] in seen {
@@ -292,18 +300,16 @@ impl Fixtures {
                         bare(scene.models, f.models[0], &place, light, eye, draw);
                     }
                     What::Table => {
-                        // Closed and turning by itself, open and turned to whoever is near.
                         let (dx, dz) = (scene.air.eye[0] - at[0] - 0.5, scene.air.eye[2] - at[2] - 0.5);
-                        let near = dx * dx + dz * dz < 9.0 && (scene.air.eye[1] - at[1]).abs() < 4.0;
-                        let way = if near { dz.atan2(dx).to_degrees() } else { scene.age * 1.1459 };
-                        let place = Place::all(&[
-                            put(0),
-                            Place::moved(0.0, 0.1 + (scene.age * 0.1).sin() * 0.01, 0.0),
-                            Place::turned(1, -way),
-                            Place::turned(2, 80.0),
-                            Place::scaled(1.0 / 16.0, 1.0 / 16.0, 1.0 / 16.0),
-                        ]);
-                        bare(scene.models, f.models[usize::from(near).min(f.models.len() - 1)], &place, light, eye, draw);
+                        let up = scene.air.eye[1] - 2.12 - at[1];
+                        let near = (dx * dx + dz * dz + up * up < 9.0).then_some((dx, dz));
+                        let now = scene.age.floor() as i64;
+                        let (tome, then) = tomes.entry(*pos).or_insert_with(|| (Tome::new(i64::from(pos[0]) << 32 ^ i64::from(pos[2])), now - 1));
+                        for _ in 0..(now - *then).clamp(0, 20) {
+                            tome.tick(near);
+                        }
+                        *then = now;
+                        tome.draw(f.models[0], scene.models, &here.mul(&tome.place(scene.age.fract())), false, scene.age.fract(), light, eye, draw);
                     }
                     What::Shulker => {
                         // Its lid rises for half a second once somebody looks in.

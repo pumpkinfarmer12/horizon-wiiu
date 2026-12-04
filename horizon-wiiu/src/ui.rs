@@ -40,12 +40,14 @@ pub struct Stack {
     pub glint: bool,
     /// Its number with its look ([`crate::look::of`]).
     pub look: i32,
+    /// How full a bundle is ([`crate::bundle::bar`]).
+    pub full: u8,
 }
 
 impl Stack {
     /// One like all of its kind.
     pub fn plain(item: i32, count: i32) -> Stack {
-        Stack { item, count, worn: 0, glint: crate::pictures::shines(item), look: item }
+        Stack { item, count, worn: 0, glint: crate::pictures::shines(item), look: item, full: 0 }
     }
 }
 
@@ -65,6 +67,8 @@ pub struct Canvas<'a> {
     within: Option<[f32; 4]>,
     /// Items that can't be used again yet, and how long still, of 1.
     pub waits: Vec<(i32, f32)>,
+    /// From which of the vertices on it goes over the figures; 0: there are none.
+    front: usize,
 }
 
 /// How text looks, from the codes in it.
@@ -154,7 +158,7 @@ impl Vignette {
 
 impl<'a> Canvas<'a> {
     pub fn new(image: &'a Interface, items: &'a [Item], now: f32) -> Canvas<'a> {
-        Canvas { image, items, vertices: Vec::with_capacity(8192), now, scale: 1.0, from: (0.0, 0.0), turn: (0.0, 1.0), within: None, waits: Vec::new() }
+        Canvas { image, items, vertices: Vec::with_capacity(8192), now, scale: 1.0, from: (0.0, 0.0), turn: (0.0, 1.0), within: None, waits: Vec::new(), front: 0 }
     }
 
     /// Draws with everything `scale` times as big, from `x`, `y`, turned by degrees.
@@ -337,6 +341,10 @@ impl<'a> Canvas<'a> {
             self.rect(x + 2.0, y + 13.0, 13.0, 2.0, [0, 0, 0, 255]);
             self.rect(x + 2.0, y + 13.0, (13.0 * left).round(), 1.0, [(r * 255.0) as u8, (g * 255.0) as u8, 0, 255]);
         }
+        if s.full > 0 {
+            self.rect(x + 2.0, y + 13.0, 13.0, 2.0, [0, 0, 0, 255]);
+            self.rect(x + 2.0, y + 13.0, f32::from(s.full & 127), 1.0, if s.full > 127 { [255, 84, 84, 255] } else { [112, 135, 255, 255] });
+        }
         // GuiGraphics.renderItemCooldown.
         if let Some((_, f)) = self.waits.iter().find(|w| w.0 == s.item) {
             let top = (16.0 * (1.0 - f)).floor();
@@ -510,6 +518,17 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// The same in a row along the bottom, where the corner is taken.
+    pub fn hints_row(&mut self, list: &[(&str, &str)]) {
+        let wide: f32 = list.iter().map(|(b, d)| (self.width(b) + 5.0).max(11.0) + self.width(d) + 12.0).sum();
+        let mut x = ((WIDTH - wide + 8.0) / 2.0).floor().max(4.0);
+        for (button, does) in list {
+            let w = self.button(button, x, HEIGHT - 14.0);
+            self.text(does, x + w + 4.0, HEIGHT - 13.0, [225, 225, 225, 255]);
+            x += w + self.width(does) + 12.0;
+        }
+    }
+
     /// A button of the GamePad, 10 high; how wide it is.
     pub fn button(&mut self, name: &str, x: f32, y: f32) -> f32 {
         let w = (self.width(name) + 5.0).max(11.0);
@@ -536,11 +555,17 @@ impl<'a> Canvas<'a> {
 
     /// Java's box for what something is, at the pointer: kept on the screen.
     pub fn tooltip(&mut self, lines: &[String], x: f32, y: f32) {
+        self.tooltip_with(lines, None, x, y);
+    }
+
+    /// The same with room for a picture under the first line; where that goes, and how wide the box is.
+    pub fn tooltip_with(&mut self, lines: &[String], picture: Option<(f32, f32)>, x: f32, y: f32) -> (f32, f32, f32) {
         if lines.is_empty() {
-            return;
+            return (0.0, 0.0, 0.0);
         }
-        let w = lines.iter().map(|l| self.width(l)).fold(0.0, f32::max);
-        let h = if lines.len() == 1 { 8.0 } else { lines.len() as f32 * 10.0 };
+        let (wide, high) = picture.unwrap_or_default();
+        let w = lines.iter().map(|l| self.width(l)).fold(wide, f32::max);
+        let h = high + if lines.len() == 1 && picture.is_none() { 8.0 } else { lines.len() as f32 * 10.0 };
         // What of the screen shows, if everything is drawn bigger.
         let (left, top) = (-self.from.0 / self.scale, -self.from.1 / self.scale);
         let (right, bottom) = (left + WIDTH / self.scale, top + HEIGHT / self.scale);
@@ -555,8 +580,14 @@ impl<'a> Canvas<'a> {
         self.stretched("tooltip/background", x - 12.0, y - 12.0, w + 24.0, h + 24.0, WHITE);
         self.stretched("tooltip/frame", x - 12.0, y - 12.0, w + 24.0, h + 24.0, WHITE);
         for (i, l) in lines.iter().enumerate() {
-            self.text(l, x, y + i as f32 * 10.0 + if i > 0 { 2.0 } else { 0.0 }, WHITE);
+            self.text(l, x, y + i as f32 * 10.0 + if i > 0 { 2.0 + high } else { 0.0 }, WHITE);
         }
+        (x, y + 12.0, w)
+    }
+
+    /// What is drawn from here on comes over the figures of a screen ([`Ui::render`]).
+    pub fn before(&mut self) {
+        self.front = self.vertices.len();
     }
 }
 
@@ -570,8 +601,8 @@ pub struct Ui {
     sampler: u32,
     buffers: [*mut Vertex; BUFFERS],
     current: usize,
-    /// Each canvas's vertices: from where, how many.
-    parts: [(usize, usize); 2],
+    /// Each canvas's vertices: from where, how many, and how many of them are behind its figures.
+    parts: [(usize, usize, usize); 2],
 }
 
 impl Ui {
@@ -606,7 +637,7 @@ impl Ui {
             assert!(!p.is_null(), "out of memory for the interface");
             p
         });
-        Ui { sampler: gfd::pixel_sampler(shaders.pixel, "uImage"), shaders, fetch, buffers, current: 0, parts: [(0, 0); 2] }
+        Ui { sampler: gfd::pixel_sampler(shaders.pixel, "uImage"), shaders, fetch, buffers, current: 0, parts: [(0, 0, 0); 2] }
     }
 
     /// Takes a frame's canvases into the next buffer; then [`Ui::render`] them, each where it belongs.
@@ -616,15 +647,17 @@ impl Ui {
         for (part, canvas) in self.parts.iter_mut().zip(canvases) {
             let count = canvas.vertices.len().min(CAPACITY - from) / 3 * 3;
             unsafe { at.add(from).copy_from_nonoverlapping(canvas.vertices.as_ptr(), count) };
-            *part = (from, count);
+            *part = (from, count, if canvas.front == 0 { count } else { canvas.front.min(count) });
             from += count;
         }
         unsafe { cafe_sys::gx2::mem::invalidate(InvalidateMode::CPU_ATTRIBUTE_BUFFER, at.cast(), (from * size_of::<Vertex>()) as u32) };
     }
 
-    /// Draws one over everything, blended. The 3D passes before it set their own state again.
-    pub fn render(&self, atlas: &ImageTexture, which: usize) {
-        let (from, count) = self.parts[which];
+    /// Draws one over everything, blended: what is behind its figures, or what goes over them. The 3D
+    /// passes before it set their own state again.
+    pub fn render(&self, atlas: &ImageTexture, which: usize, front: bool) {
+        let (from, count, behind) = self.parts[which];
+        let (from, count) = if front { (from + behind, count - behind) } else { (from, behind) };
         if count == 0 {
             return;
         }

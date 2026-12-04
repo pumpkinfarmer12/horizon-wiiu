@@ -14,6 +14,7 @@ mod advance;
 mod aim;
 mod beasts;
 mod book;
+mod bundle;
 mod border;
 mod clicks;
 mod controls;
@@ -59,6 +60,7 @@ mod terrain;
 mod text;
 mod texture;
 mod things;
+mod tome;
 mod tooltip;
 mod ui;
 mod vehicle;
@@ -416,10 +418,12 @@ fn main() {
     let world = Arc::new(RwLock::new(world::World::new(kinds, light)));
     particles.few = config.particles;
     tooltip::paintings(&models.pictures);
+    bundle::learn(&uses);
     let mut game = game::Game::new(words.clone(), uses.clone(), items, effects, attributes, tabs, config.clone());
     game.types = entity_types.clone();
     (game.stats.types, game.stats.block_items, game.stats.names) = (entity_types.clone(), block_items, stats);
     let mut controls = Controls::default();
+    let (mut away, mut stale) = (true, 0);
     let mut tick_time = 0.0f32;
 
     let sound = sound::Sound::start();
@@ -721,10 +725,13 @@ fn main() {
             let s = pad_state.read();
             (s, touch(&s))
         };
+        // What was pressed for a screen or a menu does nothing in the game until it is let go.
+        let was_away = std::mem::replace(&mut away, true);
+        stale = if was_away { pad.hold.0 } else { stale & pad.hold.0 };
         if let Some(text) = script.say.take() {
             game.type_chat(&text);
         }
-        let mut now_controls = Controls::from_gamepad(&pad, &config.binds, config.swap_sticks);
+        let mut now_controls = Controls::from_gamepad(&pad, stale, &config.binds, config.swap_sticks);
         if !DEMO {
             [now_controls.up, now_controls.down, now_controls.left, now_controls.right] = pad_state.steps(&pad, menu_open || typing.is_some() || sheets.is_open() || game.book.is_some());
         }
@@ -935,14 +942,15 @@ fn main() {
             game.stop_playing();
         } else {
             busy_with = false;
-            game.screen_input(&now_controls, dt);
+            game.screen_input(&now_controls, dt, &entities);
         }
         let idle = busy_with || game.screens.is_open();
         list_held = now_controls.list && !idle || (list_held && now_controls.list);
         if now_controls.perspective && !idle {
             game.perspective = (game.perspective + 1) % 3;
         }
-        controls.merge(if idle { Controls::idle() } else { now_controls });
+        away = idle;
+        controls.merge(if idle || was_away { Controls::idle() } else { now_controls });
         parts.done("input");
         // Ticks at 20 a second; looking and drawing every frame, between ticks.
         tick_time += dt;
@@ -1097,6 +1105,7 @@ fn main() {
         let on_pad = playing && game.pad_inventory() && game.player.is_some();
         let covered = menu_open || sheets.is_open() || game.book.is_some() || on_pad && typing.is_some();
         draw.begin(age as f32 + t);
+        let mut figures = false;
         if playing {
             let aspect = gfx.tv.width as f32 / gfx.tv.height as f32;
             let view_proj = camera.view_proj(aspect, fov, &shake);
@@ -1214,12 +1223,13 @@ fn main() {
                 game.overlay.dots = game.overlay.waypoints.dots(&view);
             }
             game.draw(&mut canvas, on_pad.then_some(&mut pad_canvas), t, list_held, covered);
-            if let Some(at) = game.screens.doll(if on_pad { game.screens.zoom() } else { 1.0 }).filter(|_| !covered && (on_pad || game.screens.is_open())) {
+            if !covered && (on_pad || game.screens.is_open()) {
+                let list = game.screens.figures(if on_pad { game.screens.zoom() } else { 1.0 }, &game.maps.borrow());
                 // Held right and left, then feet, legs, chest, head; the slots run the other way.
                 let slot = |i: usize| game.screens.slot(i).map(|s| look::of(s));
                 let worn = [slot(screen::HOTBAR + game.slot as usize), slot(screen::OFF_HAND), slot(8), slot(7), slot(6), slot(5), None, None];
-                let things = mobs::Things { items: &uses, models: &models, moving: &moving_now, eye: [0.0; 3] };
-                entity_renderer.figure(&entity_types[player_type], my_looks, my_uuid, at, &worn, age as f32 + t, things, &mut draw);
+                figures = !list.is_empty();
+                entity_renderer.figures(&list, (&entity_types[player_type], my_looks, my_uuid), &worn, game.screens.tome(), &entities, &scene, &mut draw);
             }
         } else {
             panorama(&mut draw, &images, begun.elapsed().as_secs_f32());
@@ -1270,11 +1280,12 @@ fn main() {
         for (which, screen) in [&mut gfx.tv, &mut gfx.drc].into_iter().take(if own_picture { 2 } else { 1 }).enumerate() {
             if on_pad && which == 1 {
                 screen.begin([0.1, 0.1, 0.12]);
-                ui.render(&images.atlas, 1);
-                if game.screens.doll(1.0).is_some() && !covered {
+                ui.render(&images.atlas, 1, false);
+                if figures {
                     screen.clear_depth();
                     draw.render(Phase::Figure, &Mat4::flat(ui::WIDTH, ui::HEIGHT, 400.0), &sky.air, &images, &textures);
                 }
+                ui.render(&images.atlas, 1, true);
                 continue;
             }
             let aspect = screen.width as f32 / screen.height as f32;
@@ -1310,11 +1321,12 @@ fn main() {
             } else {
                 draw.render(Phase::Sky, &Mat4::perspective(85f32.to_radians(), aspect, 0.05, 10.0), &sky.air, &images, &textures);
             }
-            ui.render(&images.atlas, 0);
-            if playing && !on_pad && !covered && game.screens.is_open() && game.screens.doll(1.0).is_some() {
+            ui.render(&images.atlas, 0, false);
+            if figures && !on_pad {
                 screen.clear_depth();
                 draw.render(Phase::Figure, &Mat4::flat(ui::WIDTH, ui::HEIGHT, 400.0), &sky.air, &images, &textures);
             }
+            ui.render(&images.atlas, 0, true);
         }
         parts.done("drawing");
         busy += now.elapsed().as_secs_f32() * 1000.0;

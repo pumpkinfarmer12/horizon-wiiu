@@ -50,6 +50,10 @@ impl Pictures {
     /// model are that other pictures go on.
     pub fn recipe(&mut self, definition: &Value, sides: &[Side], models: &mut Models, out: &mut Vec<u8>) {
         let m = &definition["model"];
+        // A bundle with something chosen in it: what is behind that and in front.
+        for part in m["cases"][0]["model"]["on_true"]["models"].as_array().into_iter().flatten().filter_map(model) {
+            self.0.extend(layers(part, models));
+        }
         let plain = match m["property"].as_str().map_or("", strip) {
             "trim_material" => &m["fallback"],
             // Wolf armour has another layer once it is dyed.

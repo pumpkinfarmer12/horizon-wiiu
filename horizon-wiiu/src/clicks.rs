@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use horizon_protocol::item::{Component, Hashed, Stack, component};
 
+use crate::bundle;
 use crate::pack::Item;
 use crate::screen::{Kind, Slot};
 
@@ -51,7 +52,13 @@ pub struct Clicks<'a> {
     pub items: &'a [Item],
     /// Where the player's own slots begin.
     pub first: usize,
+    /// Which of the things in the bundle there is chosen; -1: none.
+    pub chosen: i32,
+    /// The crafter's slots that are shut, a bit each.
+    pub shut: u16,
     pub changed: Vec<usize>,
+    /// What was to be heard.
+    pub heard: Option<&'static str>,
 }
 
 /// How many of them make a stack.
@@ -115,6 +122,7 @@ impl Clicks<'_> {
             Kind::Shulker => Some(!key.ends_with("shulker_box")),
             Kind::Furnace(_) if i == 0 => Some(true),
             Kind::Enchanting => Some(i == 0 || key == "lapis_lazuli"),
+            Kind::Crafter => Some(self.shut >> i & 1 == 0),
             _ => None,
         }
     }
@@ -175,7 +183,70 @@ impl Clicks<'_> {
         }
     }
 
+    /// BundleItem.overrideStackedOnOther and overrideOtherStackedOnMe: things go into a bundle and out of
+    /// it. None if the click is like any other; else whether it is done.
+    fn pack(&mut self, i: usize, here: &Slot, half: bool) -> Option<bool> {
+        const IN: &str = "item.bundle.insert";
+        const OUT: &str = "item.bundle.remove_one";
+        const FULL: &str = "item.bundle.insert_fail";
+        if let Some(c) = self.carried.clone().filter(|c| bundle::is(c)) {
+            match here {
+                Some(h) if !half => {
+                    if self.gives(i) {
+                        return Some(false);
+                    }
+                    let n = bundle::room(&c, h);
+                    self.heard = Some(if n > 0 { IN } else { FULL });
+                    if n > 0 {
+                        *self.carried = some(bundle::put(&c, h, n));
+                        self.set(i, many(here, h.count - n));
+                    }
+                    return Some(true);
+                }
+                None if half => {
+                    let Some((rest, out)) = bundle::take(&c, -1) else { return Some(true) };
+                    let n = match self.takes(i, &out) {
+                        None => return Some(false),
+                        Some(ok) => if ok { out.count.min(self.room(i, &out)) } else { 0 },
+                    };
+                    if n == out.count {
+                        self.heard = Some(OUT);
+                    }
+                    let left = out.count - n;
+                    *self.carried = some(if left > 0 { bundle::put(&rest, &out, left) } else { rest });
+                    self.set(i, some(Stack { count: n, ..out }));
+                    return Some(true);
+                }
+                _ => {}
+            }
+        }
+        let h = here.as_ref().filter(|h| bundle::is(h))?;
+        let c = self.carried.clone();
+        if c.is_some() == half {
+            return None;
+        }
+        if self.takes(i, h) != Some(true) {
+            return Some(false);
+        }
+        if let Some(c) = c {
+            let n = bundle::room(h, &c);
+            self.heard = Some(if n > 0 { IN } else { FULL });
+            if n > 0 {
+                self.set(i, some(bundle::put(h, &c, n)));
+                *self.carried = many(self.carried, c.count - n);
+            }
+        } else if let Some((rest, out)) = bundle::take(h, self.chosen) {
+            self.heard = Some(OUT);
+            self.set(i, some(rest));
+            *self.carried = some(out);
+        }
+        Some(true)
+    }
+
     fn pick(&mut self, i: usize, here: Slot, half: bool) -> bool {
+        if let Some(done) = self.pack(i, &here, half) {
+            return done;
+        }
         let (Some(h), Some(c)) = (here.as_deref(), self.carried.clone()) else {
             match (&here, self.carried.clone()) {
                 (Some(h), None) => {

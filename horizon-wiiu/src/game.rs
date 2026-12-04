@@ -52,6 +52,8 @@ pub const SURVIVAL: i32 = 0;
 pub const CREATIVE: i32 = 1;
 pub const ADVENTURE: i32 = 2;
 pub const SPECTATOR: i32 = 3;
+/// How fast what is ridden walks and flies, and how strongly it jumps, until the server says.
+const MOUNT: [f64; 3] = [0.225, 0.05, 0.7];
 /// The lectern's number among screens.
 const LECTERN: i32 = 17;
 
@@ -93,7 +95,7 @@ pub struct Game {
     pub riding: Option<i32>,
     pub vehicle: Option<Vehicle>,
     /// Others' speed and jump strength, for when they are ridden.
-    speeds: HashMap<i32, (f32, f64)>,
+    speeds: HashMap<i32, [f64; 3]>,
     /// What items do, by protocol id.
     pub uses: Arc<Vec<Item>>,
     pub target: Option<Hit>,
@@ -419,14 +421,18 @@ impl Game {
 
     /// One game tick: move, aim, break, place, tell the server.
     pub fn tick(&mut self, c: &mut Controls, world: &World, blocks: &Blocks, models: &Models, entities: &Entities, types: &[EntityType], particles: &mut Particles) {
+        self.overlay.under = self.player.as_ref().is_some_and(|p| p.eye_wet);
         self.overlay.tick();
+        if let Some((volume, pitch)) = self.overlay.pops.take().filter(|_| matches!(self.game_mode, SURVIVAL | ADVENTURE)) {
+            self.cue_named("ui.hud.bubble_pop", None, volume, pitch);
+        }
         self.border.tick();
         self.now += 1;
         let now = self.now;
         self.cooldowns.retain(|_, (_, to)| *to > now);
         self.go_on(entities, world, models, particles);
         particles.tick(world, blocks);
-        self.overlay.jump = self.vehicle.as_ref().filter(|v| v.kind == vehicle::Kind::Mount).map(|v| v.charge);
+        self.overlay.jump = self.vehicle.as_ref().filter(|v| v.jumps()).map(|v| (v.charge, v.cooldown > 0));
         if c.prev_slot || c.next_slot {
             self.pick_slot((self.slot + if c.next_slot { 1 } else { 8 }) % 9);
         }
@@ -539,23 +545,30 @@ impl Game {
         if let Ok(mut around) = entities.lock() {
             self.fishing = around.bobber_of(self.entity_id);
             player.pushed = around.rocket_on(self.entity_id);
-            let seat = self.riding.and_then(|id| Some((id, around.map.get(&id)?.stands(), around.map.get(&id)?.saddled(), types.get(around.map.get(&id)?.kind as usize)?)));
-            if let Some((id, (at, yaw), saddled, ty)) = seat {
-                let kind = match ty.name.as_str() {
-                    n if n.ends_with("_boat") || n.ends_with("_raft") => Some(vehicle::Kind::Boat),
-                    "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "camel" if saddled => Some(vehicle::Kind::Mount),
-                    _ => None,
-                };
-                if self.vehicle.as_ref().is_none_or(|v| v.id != id) {
-                    self.vehicle = kind.map(|k| Vehicle::new(id, k, at, yaw, ty.width, ty.height));
+            self.overlay.mount = self.riding.and_then(|id| around.map.get(&id)?.health());
+            let time = around.time;
+            // Only who sits in front steers.
+            let front = around.map.get(&self.entity_id).and_then(|e| e.seat()).is_none_or(|s| s.n == 0);
+            let holds = |key: &str| [HOTBAR + self.slot as usize, OFF_HAND].iter().any(|i| self.screens.slot(*i).and_then(|s| self.uses.get(s.item as usize)).is_some_and(|u| u.key == key));
+            let seat = self.riding.and_then(|id| {
+                let e = around.map.get_mut(&id)?;
+                let ty = types.get(e.kind as usize)?;
+                let (at, yaw) = e.stands();
+                let kind = if front { e.steers_as(ty, [holds("carrot_on_a_stick"), holds("warped_fungus_on_a_stick")]) } else { None };
+                let [speed, flying, jump] = self.speeds.get(&id).copied().unwrap_or(MOUNT);
+                Some((id, at, yaw, kind, vehicle::Beast { speed, flying, jump, ..e.beast(time) }, ty))
+            });
+            if let Some((id, at, yaw, kind, beast, ty)) = seat {
+                if self.vehicle.as_ref().map(|v| (v.id, v.kind)) != kind.map(|k| (id, k)) {
+                    if let Some(e) = self.vehicle.take().and_then(|v| around.map.get_mut(&v.id)) {
+                        e.let_go();
+                    }
+                    self.vehicle = kind.map(|k| Vehicle::new(id, k, at, yaw, ty.width, ty.height, models));
                 }
                 match &mut self.vehicle {
                     Some(v) => {
                         let old = v.body.yaw;
-                        if let Some((speed, jump)) = self.speeds.get(&id) {
-                            (v.body.walk_speed, v.jump) = (*speed, *jump);
-                        }
-                        v.tick(input, player.yaw, world, blocks, models);
+                        v.tick(input, (player.yaw, player.pitch), beast, world, blocks, models);
                         if v.kind == vehicle::Kind::Boat {
                             // The view turns with the boat, and no farther round than the neck goes.
                             let off = (player.yaw - old + 180.0).rem_euclid(360.0) - 180.0;
@@ -586,7 +599,8 @@ impl Game {
         match sits {
             Some((at, from)) => {
                 (player.previous, player.pos, player.vel) = (from, at, [0.0; 3]);
-                (player.sneaking, player.sprinting, player.on_ground) = (false, false, false);
+                (player.sneaking, player.on_ground) = (false, false);
+                player.sprinting = input.sprint && input.forward > 0.8 && self.vehicle.as_ref().is_some_and(|v| v.sprints());
             }
             None => {
                 let was = player.bounds();
@@ -669,7 +683,7 @@ impl Game {
                     self.send(play::Serverbound::PaddleBoat(play::PaddleBoat { left: paddles[0], right: paddles[1] }));
                 }
                 if let Some(power) = leaps {
-                    self.send(play::Serverbound::PlayerCommand(play::PlayerCommand { id, action: 3, data: (power * 100.0) as i32 }));
+                    self.send(play::Serverbound::PlayerCommand(play::PlayerCommand { id, action: 3, data: power }));
                 }
             }
         } else if moved && turned {
@@ -748,6 +762,11 @@ impl Game {
         }
         if c.pick_pressed
             && walking
+            && let Some(id) = self.entity_target
+        {
+            self.send(play::Serverbound::PickItemFromEntity(play::PickItemFromEntity { id, include_data: false }));
+        } else if c.pick_pressed
+            && walking
             && let Some(hit) = self.target
         {
             self.send(play::Serverbound::PickItemFromBlock(play::PickItemFromBlock { pos: hit.pos, include_data: false }));
@@ -755,6 +774,7 @@ impl Game {
         self.break_blocks(c.attack && free && spear.is_none(), world, blocks, models, particles, in_water, player_on_ground);
         self.use_items(c.use_item && walking && !busy, world, blocks, models, particles, c.sneak, entities, types);
         particles.look_around(eye, world, &mut self.cues);
+        self.screens.tick();
         self.send(play::Serverbound::ClientTickEnd(Empty));
         if let Ok(mut around) = entities.lock()
             && let Some(p) = &self.player
@@ -1216,7 +1236,7 @@ impl Game {
             number: stack.map_or(0, |s| s.item),
             named: stack.is_some_and(|s| s.component(component::CUSTOM_NAME).is_some()),
             sneaking,
-            taken: around.map.values().any(|o| o.seat() == Some(id)),
+            taken: around.map.values().any(|o| o.seat().is_some_and(|s| s.on == id)),
         };
         aim::answers(e, types.get(e.kind as usize)?, &with)
     }
@@ -1461,11 +1481,12 @@ impl Game {
                 }
             }
             P::UpdateAttributes(p) => {
-                let s = self.speeds.entry(p.id).or_insert((0.225, 0.7));
+                let s = self.speeds.entry(p.id).or_insert(MOUNT);
                 for a in &p.values {
                     match a.attribute {
-                        26 => s.0 = attribute(a, &[]) as f32,
-                        19 => s.1 = attribute(a, &[]),
+                        26 => s[0] = attribute(a, &[]),
+                        15 => s[1] = attribute(a, &[]),
+                        19 => s[2] = attribute(a, &[]),
                         _ => {}
                     }
                 }
@@ -1577,7 +1598,16 @@ impl Game {
             }
             p => {
                 let was_open = self.screens.is_open();
+                let mount = if let P::MountScreenOpen(p) = &p { Some(p.entity) } else { None };
                 self.screens.packet(p, &words);
+                if let Some(id) = mount
+                    && let Ok(around) = entities.lock()
+                    && let Some(e) = around.map.get(&id)
+                    && let Some(kind) = around.types.get(e.kind as usize).map(|t| t.name.as_str())
+                {
+                    let name = e.name.clone().or_else(|| words.get(&format!("entity.minecraft.{kind}")).cloned());
+                    self.screens.mounted(id, kind, name.unwrap_or_default());
+                }
                 if self.screens.is_open() && !was_open {
                     self.stop_playing();
                 }
@@ -1667,9 +1697,19 @@ impl Game {
         self.settings.gamepad == GamePad::Inventory
     }
 
+    /// MultiPlayerGameMode.isServerControlledInventory: the server opens what is ridden.
+    fn mount_opens(&self, entities: &Entities) -> bool {
+        let Some(id) = self.riding else { return false };
+        let Ok(around) = entities.lock() else { return false };
+        around.map.get(&id).and_then(|e| around.types.get(e.kind as usize)).is_some_and(|t| {
+            let n = t.name.as_str();
+            n.ends_with("_chest_boat") || n.ends_with("_chest_raft") || matches!(n, "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "llama" | "trader_llama" | "camel" | "camel_husk" | "nautilus" | "zombie_nautilus")
+        })
+    }
+
     /// Handles the GamePad while a screen is open, and the button that opens the inventory. Touching the
     /// GamePad works on an inventory that is always there too.
-    pub fn screen_input(&mut self, c: &Controls, dt: f32) {
+    pub fn screen_input(&mut self, c: &Controls, dt: f32, entities: &Entities) {
         if self.player.is_none() {
             return;
         }
@@ -1683,7 +1723,10 @@ impl Game {
             return;
         }
         if !self.screens.is_open() {
-            if c.inventory {
+            if c.inventory && self.mount_opens(entities) {
+                // LocalPlayer.sendOpenInventory.
+                self.send(play::Serverbound::PlayerCommand(play::PlayerCommand { id: self.entity_id, action: 5, data: 0 }));
+            } else if c.inventory {
                 self.screens.open_own(self.game_mode == CREATIVE, self.slot as usize);
                 self.stop_playing();
             } else if self.pad_inventory() && self.game_mode != SPECTATOR {
@@ -1697,7 +1740,10 @@ impl Game {
             }
             return;
         }
-        let names = Names { items: &self.items, uses: &self.uses, words: &self.words, enchantments: &self.enchantments, effects: &self.effects, attributes: &self.attributes, level: 0, creative: false };
+        for (name, volume, pitch) in std::mem::take(&mut self.screens.heard) {
+            self.cue_named(name, None, volume, pitch);
+        }
+        let names = Names { items: &self.items, uses: &self.uses, words: &self.words, enchantments: &self.enchantments, effects: &self.effects, attributes: &self.attributes, level: 0, creative: false, maps: &self.maps };
         for p in self.screens.read(&names) {
             self.send(p);
         }
@@ -1800,7 +1846,7 @@ impl Game {
     }
 
     pub fn names(&self) -> Names<'_> {
-        Names { items: &self.items, uses: &self.uses, words: &self.words, enchantments: &self.enchantments, effects: &self.effects, attributes: &self.attributes, level: self.overlay.level(), creative: self.game_mode == CREATIVE }
+        Names { items: &self.items, uses: &self.uses, words: &self.words, enchantments: &self.enchantments, effects: &self.effects, attributes: &self.attributes, level: self.overlay.level(), creative: self.game_mode == CREATIVE, maps: &self.maps }
     }
 
     /// The HUD and any open screen. `t`: how far into the tick; `list`: show the players; `pad`: what
@@ -1826,14 +1872,14 @@ impl Game {
             if !covered {
                 self.screens.draw(pad, &names, open, self.settings.hints, self.screens.zoom());
             }
-            if !covered && self.screens.doll(1.0).is_some() {
+            if !covered && self.screens.shows_own() {
                 self.overlay.draw_effect_list(pad, &self.effects, &self.words, 2.0, 2.0, false);
             }
         } else if open {
             // Screen.renderTransparentBackground.
             c.shade(0.0, 0.0, WIDTH, HEIGHT, [16, 16, 16, 192], [16, 16, 16, 208]);
             self.screens.draw(c, &names, true, self.settings.hints, 1.0);
-            if self.screens.doll(1.0).is_some() {
+            if self.screens.shows_own() {
                 self.overlay.draw_effect_list(c, &self.effects, &self.words, 2.0, 2.0, true);
             }
         }

@@ -56,6 +56,8 @@ struct Mark {
 }
 
 struct Map {
+    scale: i8,
+    locked: bool,
     colors: Vec<u8>,
     marks: Vec<Mark>,
     /// Its place in the image, and what of it isn't there yet: left, top, right, bottom.
@@ -78,7 +80,8 @@ impl Maps {
     }
 
     pub fn take(&mut self, p: MapItemData, words: &Words) {
-        let m = self.known.entry(p.map_id).or_insert_with(|| Map { colors: vec![0; SIDE * SIDE], marks: Vec::new(), slot: None, stale: Some([0, 0, SIDE, SIDE]) });
+        let m = self.known.entry(p.map_id).or_insert_with(|| Map { scale: p.scale, locked: p.locked, colors: vec![0; SIDE * SIDE], marks: Vec::new(), slot: None, stale: Some([0, 0, SIDE, SIDE]) });
+        (m.scale, m.locked) = (p.scale, p.locked);
         if let Some(marks) = p.decorations {
             m.marks = marks
                 .into_iter()
@@ -96,6 +99,11 @@ impl Maps {
             let [l, t, r, b] = m.stale.unwrap_or([x, y, x + w, y + h]);
             m.stale = Some([l.min(x), t.min(y), r.max(x + w), b.max(y + h)]);
         }
+    }
+
+    /// How much of the world a map shows, and whether it is locked; none if it isn't known.
+    pub fn about(&self, id: i32) -> Option<(i8, bool)> {
+        self.known.get(&id).map(|m| (m.scale, m.locked))
     }
 
     /// A map is to be seen this frame: where it is in the image.

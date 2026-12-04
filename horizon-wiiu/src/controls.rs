@@ -151,8 +151,9 @@ pub struct Controls {
 }
 
 impl Controls {
-    pub fn from_gamepad(s: &Status, binds: &Binds, swap_sticks: bool) -> Controls {
-        let held = |a: Action| binds.of(a).0 != 0 && s.hold.contains(binds.of(a));
+    /// `stale`: buttons that have to be let go before they do anything again.
+    pub fn from_gamepad(s: &Status, stale: u32, binds: &Binds, swap_sticks: bool) -> Controls {
+        let held = |a: Action| binds.of(a).0 & !stale != 0 && s.hold.contains(binds.of(a));
         let hit = |a: Action| binds.of(a).0 != 0 && s.trigger.contains(binds.of(a));
         let raw = |b: Button| s.trigger.contains(b);
         let (left, right) = ((s.left_stick.x, s.left_stick.y), (s.right_stick.x, s.right_stick.y));

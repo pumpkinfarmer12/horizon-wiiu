@@ -10,6 +10,12 @@ fn client_pose(m: &Mob, game_time: i64) -> (i64, bool) {
     (game_time - tick.abs(), tick < 0)
 }
 
+/// `Camel.refuseToMove`: it sits, gets up or lies down.
+pub fn refuses(m: &Mob, game_time: i64) -> bool {
+    let (time, sitting) = client_pose(m, game_time);
+    sitting || time < STAND_UP
+}
+
 /// `Camel.setupAnimationStates` for a pose time and whether it sits.
 fn animation_states(m: &mut Mob, pose_time: i64, sitting: bool) {
     let age = m.age as f32;

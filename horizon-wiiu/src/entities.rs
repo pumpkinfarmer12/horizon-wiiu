@@ -18,17 +18,21 @@ use crate::look;
 use crate::math::{Frustum, Mat4, Place};
 use crate::mobs::{Mobs, Subject, Things, block};
 use crate::pack::{EntityType, Interface, Item, Kind, Models, Odd, Stands};
+use crate::screen::{Figure, Shown as Placed};
 use crate::skins::Skin;
 use crate::sky::Air;
 use crate::text::{Words, rich};
 use crate::things::{self, Moving, Where};
+use crate::tome::Tome;
+use crate::vehicle::{Beast, Kind as Reins};
 use crate::world::{Grid, World};
 
 /// What somebody sits on, and which of how many that do.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Seat {
     pub on: i32,
-    n: usize,
+    /// 0 is in front.
+    pub n: usize,
     of: usize,
 }
 
@@ -57,11 +61,15 @@ pub struct Entity {
     pub look: [i32; 4],
     skin: Option<Skin>,
     /// A name of its own, and whether it always shows.
-    name: Option<String>,
+    pub name: Option<String>,
     name_shows: bool,
     rides: Option<Seat>,
     /// The player steers it: it is where the player says.
     steered: bool,
+    /// The stick was just used, for that many ticks; a strider shivers; a happy ghast holds still.
+    boost: Option<i32>,
+    shivers: bool,
+    still: bool,
     /// What only some kinds have.
     more: Option<Box<More>>,
     pub mob: Option<Box<Mob>>,
@@ -227,6 +235,9 @@ impl Entity {
             name_shows: false,
             rides: None,
             steered: false,
+            boost: None,
+            shivers: false,
+            still: false,
             more: has_more.then(|| Box::new(More { side: p.data, ..More::default() })),
             mob: ty.and_then(|t| Mob::new(p.id, &t.name, [t.width, t.height], p.position, yaw, turn(p.head_yaw), pitch)).map(Box::new),
             dragon: (stands == Stands::Dragon).then(|| Box::new(Dragon::new(p.position[1], yaw))),
@@ -408,13 +419,40 @@ impl Entity {
         self.item.is_some()
     }
 
-    /// Somebody sits on it.
-    pub fn seat(&self) -> Option<i32> {
-        self.rides.map(|r| r.on)
+    /// What it sits on.
+    pub fn seat(&self) -> Option<Seat> {
+        self.rides
     }
 
     pub fn saddled(&self) -> bool {
         self.worn[7].is_some()
+    }
+
+    /// Who sits on it in front holds the reins: as what, if it lets them. `sticks`: a carrot and a
+    /// fungus are in somebody's hands.
+    pub fn steers_as(&self, ty: &EntityType, sticks: [bool; 2]) -> Option<Reins> {
+        let (saddled, grown) = (self.saddled(), self.mob.as_ref().is_none_or(|m| !m.is_baby()));
+        match ty.name.as_str() {
+            n if n.ends_with("_boat") || n.ends_with("_raft") => Some(Reins::Boat),
+            "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "llama" | "trader_llama" if saddled => Some(Reins::Horse),
+            "camel" | "camel_husk" if saddled => Some(Reins::Camel),
+            "pig" if saddled && sticks[0] => Some(Reins::Pig),
+            "strider" if saddled && sticks[1] => Some(Reins::Strider),
+            "nautilus" | "zombie_nautilus" if saddled => Some(Reins::Nautilus),
+            "happy_ghast" if self.worn[6].is_some() && !self.still && grown => Some(Reins::Ghast),
+            _ => None,
+        }
+    }
+
+    /// What steering it needs to know, besides its attributes.
+    pub fn beast(&mut self, time: i64) -> Beast {
+        let refuses = self.mob.as_ref().is_some_and(|m| matches!(m.species(), Species::Camel | Species::CamelHusk) && horizon_mobs::camel::refuses(m, time));
+        Beast { refuses, cold: self.shivers, boost: self.boost.take(), ..Beast::default() }
+    }
+
+    /// How healthy it is, out of what, if it lives.
+    pub fn health(&self) -> Option<(f32, f32)> {
+        self.mob.as_ref().map(|m| (m.health, m.max_health))
     }
 
     /// Where it is and which way it looks.
@@ -875,6 +913,9 @@ pub fn track(entities: &Entities, packet: play::Clientbound) {
                 }
                 e.say_thing(ty, slot, &value);
                 match (slot, value) {
+                    (18, Value::Int(n)) if matches!(ty.name.as_str(), "pig" | "strider") => e.boost = Some(n),
+                    (19, Value::Bool(v)) if ty.name == "strider" => e.shivers = v,
+                    (19, Value::Bool(v)) if ty.name == "happy_ghast" => e.still = v,
                     (0, Value::Byte(flags)) => (e.burning, e.invisible, e.sneaking) = (flags & 1 != 0, flags & 0x20 != 0, flags & 2 != 0),
                     (2, Value::OptText(name)) => {
                         e.name = name.map(|n| rich(&n, words));
@@ -1132,11 +1173,13 @@ pub struct EntityRenderer {
     pub mobs: Mobs,
     /// The player's figure in the inventory.
     doll: Option<Box<Mob>>,
+    /// Where it looks, as that catches up.
+    looks: (f32, f32),
 }
 
 impl EntityRenderer {
     pub fn new(types: Arc<Vec<EntityType>>, mobs: Mobs) -> EntityRenderer {
-        EntityRenderer { types, mobs, doll: None }
+        EntityRenderer { types, mobs, doll: None, looks: (0.0, 0.0) }
     }
 
     /// This frame's entities into `draw`. `me` is the player's own entity, `names` whether to write
@@ -1331,42 +1374,130 @@ impl EntityRenderer {
         }
     }
 
-    /// The player's figure in the inventory: its feet's middle and size in the interface's pixels,
-    /// and what it wears as entities do (InventoryScreen.renderEntityInInventory).
+    /// What stands in the open screen (GuiGraphicsExtractor.entity and its kin): the player, an animal,
+    /// an armour stand, a book, maps. Places are the interface's; what is nearer has a greater z.
     #[allow(clippy::too_many_arguments)]
-    pub fn figure(&mut self, player: &EntityType, skin: Option<Skin>, uuid: u128, (x, y, tall): (f32, f32, f32), worn: &[Option<i32>; 8], age: f32, mut t: Things, draw: &mut Draw) {
-        let doll = self.doll.get_or_insert_with(|| Box::new(Mob::new(0, "player", [0.6, 1.8], [0.0; 3], 0.0, 0.0, 0.0).expect("a player")));
-        // It looks about a little, as Java's follows the mouse.
-        let (yaw, pitch) = ((age * 0.013).sin() * 25.0, (age * 0.009).sin() * 8.0);
-        (doll.body_yaw, doll.previous_body_yaw) = (yaw * 0.6, yaw * 0.6);
-        (doll.head_yaw, doll.previous_head_yaw) = (yaw, yaw);
-        (doll.head_pitch, doll.previous_head_pitch) = (pitch, pitch);
-        doll.age = age as i32;
-        for (slot, held) in doll.extra.hands.iter_mut().enumerate() {
-            *held = worn[slot].and_then(|i| t.items.get(look::item(i) as usize)).map(|i| mob::held(&i.key));
-        }
-        let s = tall / 1.8;
-        let origin = glam::Mat4::from_scale_rotation_translation(glam::Vec3::new(s, -s, s), glam::Quat::IDENTITY, glam::Vec3::new(x, y, 0.0)) * glam::Mat4::from_rotation_x(-pitch.to_radians());
-        let doll = &*doll;
-        let base = Place::from(horizon_mobs::stance::base_transform_at(doll, age.fract(), origin));
-        t.eye = [x, y, 10_000.0];
+    pub fn figures(&mut self, list: &[Placed], (player, skin, uuid): (&EntityType, Option<Skin>, u128), worn: &[Option<i32>; 8], tome: Option<&Tome>, entities: &Entities, scene: &Scene, draw: &mut Draw) {
         draw.phase(Phase::Figure);
-        let subject = Subject {
-            ty: player,
-            m: Some(doll),
-            stand: None,
-            baby: false,
-            worn,
-            look: [0; 4],
-            skin: skin.map_or_else(|| crate::skins::default(uuid), Skin::number),
-            cape: skin.and_then(Skin::cape),
-            name: "",
-            unseen: false,
-            stuck: [0; 2],
-            parrots: [0; 2],
-            partial: age.fract(),
-        };
-        self.mobs.draw(&subject, base, [1.0; 3], false, &t, draw);
+        let t = scene.age.fract();
+        for (figure, (x, y), s) in list {
+            let (x, y, s) = (*x, *y, *s);
+            let near = [x, y, 10_000.0];
+            let things = || Things { items: scene.items, models: scene.models, moving: scene.moving, eye: near };
+            // extractEntityInInventoryFollowsMouse.
+            let look = |to: (f32, f32)| ((to.0 / 40.0).atan() * 20.0, (to.1 / 40.0).atan() * 20.0);
+            match *figure {
+                Figure::Me { to } => {
+                    let to = look(to);
+                    // The cursor jumps from slot to slot; the head doesn't.
+                    let way = &mut self.looks;
+                    (way.0, way.1) = (way.0 + (to.0 - way.0) * 0.2, way.1 + (to.1 - way.1) * 0.2);
+                    let (yaw, pitch) = (way.0, -way.1);
+                    let doll = self.doll.get_or_insert_with(|| Box::new(Mob::new(0, "player", [0.6, 1.8], [0.0; 3], 0.0, 0.0, 0.0).expect("a player")));
+                    (doll.body_yaw, doll.previous_body_yaw) = (yaw, yaw);
+                    (doll.head_yaw, doll.previous_head_yaw) = (yaw * 2.0, yaw * 2.0);
+                    (doll.head_pitch, doll.previous_head_pitch) = (pitch, pitch);
+                    doll.age = scene.age as i32;
+                    for (slot, held) in doll.extra.hands.iter_mut().enumerate() {
+                        *held = worn[slot].and_then(|i| scene.items.get(look::item(i) as usize)).map(|i| mob::held(&i.key));
+                    }
+                    let origin = glam::Mat4::from_scale_rotation_translation(glam::Vec3::new(s, -s, s), glam::Quat::IDENTITY, glam::Vec3::new(x, y, 0.0))
+                        * glam::Mat4::from_rotation_x(-pitch.to_radians())
+                        * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.9625, 0.0));
+                    let doll = &*doll;
+                    let base = Place::from(horizon_mobs::stance::base_transform_at(doll, t, origin));
+                    let subject = Subject {
+                        ty: player,
+                        m: Some(doll),
+                        stand: None,
+                        baby: false,
+                        worn,
+                        look: [0; 4],
+                        skin: skin.map_or_else(|| crate::skins::default(uuid), Skin::number),
+                        cape: skin.and_then(Skin::cape),
+                        name: "",
+                        unseen: false,
+                        stuck: [0; 2],
+                        parrots: [0; 2],
+                        partial: t,
+                    };
+                    self.mobs.draw(&subject, base, [1.0; 3], false, &things(), draw);
+                }
+                Figure::Mount { id, to } => {
+                    let Ok(around) = entities.lock() else { continue };
+                    let Some(e) = around.map.get(&id) else { continue };
+                    let (Some(ty), Some(m)) = (around.types.get(e.kind as usize), e.mob.as_deref()) else { continue };
+                    let (yaw, up) = look(to);
+                    let size = m.model_scale();
+                    let k = s / size.max(0.01);
+                    let origin = glam::Mat4::from_scale_rotation_translation(glam::Vec3::new(k, -k, k), glam::Quat::IDENTITY, glam::Vec3::new(x, y, 0.0))
+                        * glam::Mat4::from_rotation_x(up.to_radians())
+                        * glam::Mat4::from_translation(glam::Vec3::new(0.0, -(ty.height / 2.0 + 0.25) * size, 0.0))
+                        // Whichever way it stands out there.
+                        * glam::Mat4::from_rotation_y((m.previous_body_yaw + (m.body_yaw - m.previous_body_yaw) * t - yaw).to_radians());
+                    let base = Place::from(horizon_mobs::stance::base_transform_at(m, t, origin));
+                    let subject = Subject {
+                        ty,
+                        m: Some(m),
+                        stand: None,
+                        baby: m.is_baby(),
+                        worn: &e.worn,
+                        look: e.look,
+                        skin: 0,
+                        cape: None,
+                        name: "",
+                        unseen: false,
+                        stuck: [0; 2],
+                        parrots: [0; 2],
+                        partial: t,
+                    };
+                    self.mobs.draw(&subject, base, [1.0; 3], false, &things(), draw);
+                }
+                Figure::Stand(item) => {
+                    let Some(ty) = self.types.iter().find(|t| t.name == "armor_stand") else { continue };
+                    let mut worn = [None; 8];
+                    if let Some(i) = item {
+                        // Feet to head here, the other way round there; anything else in its left hand.
+                        let at = scene.items.get(look::item(i) as usize).and_then(|u| u.worn).map_or(1, |(w, _)| 5 - usize::from(w.min(3)));
+                        worn[at] = Some(i);
+                    }
+                    let base = Place::all(&[
+                        Place::moved(x, y, 0.0),
+                        Place::scaled(s, s, -s),
+                        Place::moved(0.0, 1.0, 0.0),
+                        Place::turned(0, 25.0),
+                        Place::turned(2, 180.0),
+                        Place::turned(1, 180.0 - 210.0),
+                        Place::scaled(-1.0, -1.0, 1.0),
+                        Place::moved(0.0, -1.501, 0.0),
+                    ]);
+                    let parts = More::default().parts;
+                    let subject =
+                        Subject { ty, m: None, stand: Some((&parts, 4 | 8, 210.0)), baby: false, worn: &worn, look: [0; 4], skin: 0, cape: None, name: "", unseen: false, stuck: [0; 2], parrots: [0; 2], partial: t };
+                    self.mobs.draw(&subject, base, [1.0; 3], false, &things(), draw);
+                }
+                Figure::Tome => {
+                    let table = scene.models.fixtures.iter().find(|f| f.what == crate::pack::What::Table);
+                    if let (Some(tome), Some(f)) = (tome, table) {
+                        let place = Place::all(&[Place::moved(x, y, 0.0), Place::scaled(s, s, -s), tome.lies(t)]);
+                        tome.draw(f.models[0], scene.models, &place, true, t, [1.0; 3], Some(near), draw);
+                    }
+                }
+                Figure::Map { id, sheet } => {
+                    // The second lies on the first.
+                    let place = Place::all(&[Place::moved(x, y, if sheet.is_some() { 10.0 } else { 0.0 }), Place::scaled(s, s, -s)]);
+                    if let Some((dx, dy)) = sheet
+                        && let Some(s) = scene.atlas.sprites.get("container/cartography_table/duplicated_map")
+                    {
+                        let [u, v, w, h] = s.at.map(f32::from);
+                        let k = 1.0 / 0.34;
+                        let at = |a: f32, b: f32| Vertex::of(place.point([dx + a * w * k, dy + b * h * k, 1.0]), u + a * w, v + b * h, [255; 4]);
+                        draw.quad(Img::Atlas, Mode::Solid, [at(0.0, 1.0), at(1.0, 1.0), at(1.0, 0.0), at(0.0, 0.0)]);
+                    }
+                    scene.paper.map(id, true, &place, [1.0; 3], draw);
+                }
+            }
+        }
     }
 }
 
