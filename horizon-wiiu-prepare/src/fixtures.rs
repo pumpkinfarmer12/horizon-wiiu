@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::entities::{Entities, SKINS};
+use crate::entities::Entities;
 
 /// Rows of a 3 × 4 matrix; a block is 1 wide.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,7 +295,7 @@ pub fn fixture(all: &Value, assets: &Path, name: &str, p: &serde_json::Map<Strin
         }
     }
     for (layer, texture, _) in &pieces {
-        models.push(entities.model(all, assets, layer, texture, "Still")?);
+        models.push(entities.model(all, assets, layer, texture)?);
     }
     let mut out = vec![kind];
     out.extend_from_slice(&tint);
@@ -323,9 +323,4 @@ fn book_pose(open: f64, flip1: f64, flip2: f64) -> Vec<(&'static str, usize, f64
         ("flip_page2", 4, open - open * 2.0 * flip2),
         ("flip_page2", 0, x),
     ]
-}
-
-/// Every player's head: the default skins', then the fetched ones'.
-pub fn heads(all: &Value, assets: &Path, entities: &mut Entities) -> Vec<u16> {
-    (0..SKINS).map(|i| entities.model(all, assets, "player_head#main", &crate::entities::skin(i).0, "Still").unwrap()).collect()
 }

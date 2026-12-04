@@ -80,7 +80,7 @@ impl Atlas {
         self.sprites.push(Sprite { name, w, h, px, border, stretch });
     }
 
-    pub fn new(assets: &Path, effects: &[String]) -> Atlas {
+    pub fn new(assets: &Path, effects: &[String], pictures: &crate::pictures::Pictures) -> Atlas {
         let mut a = Atlas::default();
         let t = assets.join("textures");
         for (name, path) in pngs(&t.join("gui/sprites")) {
@@ -124,6 +124,16 @@ impl Atlas {
             let Some((px, w)) = read_rgba(&path) else { continue };
             let px = (0..40).flat_map(|y| px[((y + 1) * w + 1) * 4..][..80].to_vec()).collect();
             a.sprites.push(Sprite { name: format!("banner/{name}"), w: 20, h: 40, px, border: [0; 4], stretch: true });
+        }
+        // The same for shields, at their own size.
+        for (name, path) in pngs(&t.join("entity/shield")) {
+            let Some((px, w)) = read_rgba(&path) else { continue };
+            let px = (0..22).flat_map(|y| px[((y + 1) * w + 1) * 4..][..48].to_vec()).collect();
+            a.sprites.push(Sprite { name: format!("shield/{name}"), w: 12, h: 22, px, border: [0; 4], stretch: true });
+        }
+        // What some items' pictures are put together from.
+        for (name, px, w) in pictures.read(assets) {
+            a.sprites.push(Sprite { name, w, h: w, px: px[..w * w * 4].to_vec(), border: [0; 4], stretch: true });
         }
         a.add("advancements/window".into(), &t.join("gui/advancements/window.png"), Some((252, 140)));
         for (name, path) in pngs(&t.join("gui/advancements/backgrounds")) {
@@ -231,6 +241,8 @@ pub fn images(assets: &Path, pack: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let t = assets.join("textures");
     let mut list: Vec<(String, PathBuf, usize)> = [
         ("clouds", "environment/clouds"),
+        ("glint_item", "misc/enchanted_glint_item"),
+        ("glint_armor", "misc/enchanted_glint_armor"),
         ("rain", "environment/rain"),
         ("snow", "environment/snow"),
         ("end_sky", "environment/end_sky"),

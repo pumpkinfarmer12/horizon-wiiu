@@ -11,7 +11,6 @@
 //! and then its border faces are right the first time.
 
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +18,7 @@ use horizon_protocol::chunk::SectionLight;
 
 use crate::mesh::SectionMesher;
 use crate::pack::Models;
+use crate::queue::{Receiver, RecvTimeoutError, Sender};
 use crate::sys::{Core, place};
 use crate::terrain::Mesh;
 use crate::world::{BiomeColors, Column, Grid, OPEN, Sight, World};

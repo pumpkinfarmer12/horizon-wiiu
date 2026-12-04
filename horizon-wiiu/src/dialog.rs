@@ -1021,7 +1021,7 @@ impl Sheets {
                 Part::Line(l, x, y) => c.text(l, *x, y + up, WHITE),
                 Part::Item(name, count, x, y) => {
                     let item = items.iter().position(|i| i.key == *name).unwrap_or(0) as i32;
-                    c.item(ui::Stack { item, count: *count, worn: 0, glint: false }, *x, y + up);
+                    c.item(ui::Stack::plain(item, *count), *x, y + up);
                 }
                 Part::Goal(g, [x, y, w, h]) => {
                     let (at, here) = ([*x, y + up, *w, *h], *g == s.focus);

@@ -22,6 +22,9 @@ mod entities;
 mod fixtures;
 mod icons;
 mod models;
+mod pictures;
+#[cfg(test)]
+mod poses;
 mod sounds;
 mod species;
 
@@ -34,7 +37,7 @@ use serde_json::Value;
 use models::{Model, Models, Pick, Quad};
 
 const MAGIC: &[u8; 4] = b"HZWB";
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 pub const SIZE: usize = 16;
 const MIPS: usize = 5;
 
@@ -539,6 +542,10 @@ fn main() {
                 "scaffolding" => 8,
                 "bubble_column" if is("drag", "true") => 11,
                 "bubble_column" => 10,
+                n if n.ends_with("rail") => {
+                    let shapes = ["north_south", "east_west", "ascending_east", "ascending_west", "ascending_north", "ascending_south", "south_east", "south_west", "north_west", "north_east"];
+                    24 + shapes.iter().position(|w| is("shape", w)).unwrap_or(0) as u8
+                }
                 _ => 0,
             };
             // Shapes that depend on more than the state, which the table leaves out: as they are to
@@ -626,28 +633,29 @@ fn main() {
         put_name(&mut pack, strip(name));
         pack.extend(entities.describe(&shapes, &assets, name, &item_number));
     }
-    let armour = entities.armour(&shapes, &assets);
-    let mut more = Vec::new();
-    for m in armour {
-        more.extend_from_slice(&m.to_be_bytes());
-    }
+    let mut more = entities.worn(&shapes, &assets);
+    more.extend(entities::animations(&read_json(&resources.join("mob-data.json")).expect("mob-data.json")));
     // Banners' patterns: the flag of a standing one and of one on a wall; and players' heads.
     let mut patterns: Vec<String> = fs::read_dir(assets.join("textures/entity/banner"))
         .expect("banner patterns")
         .filter_map(|f| Some(f.ok()?.file_name().to_str()?.strip_suffix(".png")?.to_string()))
         .filter(|n| n != "banner_base")
         .collect();
+    // What a shield has under its patterns.
+    patterns.push("shield_base".into());
     patterns.sort();
     more.extend_from_slice(&(patterns.len() as u16).to_be_bytes());
     for n in &patterns {
         put_name(&mut more, n);
         for flag in ["standing_banner#flag", "wall_banner#flag"] {
-            more.extend_from_slice(&entities.model(&shapes, &assets, flag, &format!("entity/banner/{n}"), "Still").unwrap_or(0xFFFF).to_be_bytes());
+            more.extend_from_slice(&entities.model(&shapes, &assets, flag, &format!("entity/banner/{n}")).unwrap_or(0xFFFF).to_be_bytes());
         }
+        // And a shield's plate.
+        let shield = assets.join(format!("textures/entity/shield/{n}.png")).exists().then(|| entities.model(&shapes, &assets, "shield#main", &format!("entity/shield/{n}"))).flatten();
+        more.extend_from_slice(&shield.unwrap_or(0xFFFF).to_be_bytes());
     }
-    let heads = fixtures::heads(&shapes, &assets, &mut entities);
-    more.extend_from_slice(&(heads.len() as u16).to_be_bytes());
-    heads.iter().for_each(|h| more.extend_from_slice(&h.to_be_bytes()));
+    // A player's head, with the first skin.
+    more.extend_from_slice(&entities.model(&shapes, &assets, "player_head#main", "entity/player/slim/alex").unwrap_or(0xFFFF).to_be_bytes());
     more.extend_from_slice(&(fixtures.len() as u16).to_be_bytes());
     fixtures.iter().for_each(|f| more.extend(f));
     // Pictures drawn without a model: paintings (with their size in blocks), beams, the bobber, and
@@ -655,9 +663,16 @@ fn main() {
     let mut pictures: Vec<(String, [u16; 4])> = Vec::new();
     let mut paintings: Vec<String> = fs::read_dir(assets.join("textures/painting")).expect("paintings").filter_map(|f| Some(f.ok()?.file_name().to_str()?.strip_suffix(".png")?.to_string())).collect();
     paintings.sort();
-    let others = ["entity/beacon/beacon_beam", "entity/fishing/fishing_hook", "entity/end_portal/end_gateway_beam"].map(String::from);
-    for n in paintings.iter().map(|p| format!("painting/{p}")).chain(others).chain((0..entities::FETCHED).map(|i| format!("fetched{i}"))) {
+    let others = [
+        "entity/beacon/beacon_beam", "entity/fishing/fishing_hook", "entity/end_portal/end_gateway_beam", "entity/guardian/guardian_beam", "entity/end_crystal/end_crystal_beam",
+        "entity/enderdragon/dragon_fireball", "entity/equipment/wings/elytra",
+    ];
+    for n in paintings.iter().map(|p| format!("painting/{p}")).chain(others.map(String::from)) {
         pictures.push((n.clone(), entities.picture(&assets, &n)));
+    }
+    // Where capes and trimmed armour go.
+    for n in (0..entities::CAPES).map(|i| format!("cape{i}")).chain((0..entities::TRIMMED).map(|i| format!("trim{i}"))) {
+        pictures.push((n.clone(), entities.picture(&assets, &format!("room64x32 {n}"))));
     }
     more.extend_from_slice(&(pictures.len() as u16).to_be_bytes());
     for (n, at) in &pictures {
@@ -685,11 +700,12 @@ fn main() {
     // The models themselves come here once the items have named theirs.
     let models_at = pack.len();
     // Items by protocol id: the name people see. Their icons follow in the same order.
-    let language = read_json(&assets.join("lang/en_us.json")).expect("lang/en_us.json");
+    let language = language(&assets);
     // After them, what some look like in use: the app finds these by name.
-    const IN_USE: [&str; 11] = [
+    const IN_USE: [&str; 22] = [
         "bow_pulling_0", "bow_pulling_1", "bow_pulling_2", "crossbow_pulling_0", "crossbow_pulling_1", "crossbow_pulling_2", "crossbow_arrow", "crossbow_firework", "fishing_rod_cast", "shield_blocking",
-        "trident_throwing",
+        "trident_throwing", "tooting_goat_horn", "brush_brushing_0", "brush_brushing_1", "brush_brushing_2", "wooden_spear_in_hand", "stone_spear_in_hand", "copper_spear_in_hand", "iron_spear_in_hand",
+        "golden_spear_in_hand", "diamond_spear_in_hand", "netherite_spear_in_hand",
     ];
     let items: Vec<String> = items.into_iter().chain(IN_USE.map(|n| format!("minecraft:{n}"))).collect();
     let in_use = |n: &str| -> Option<Value> {
@@ -713,6 +729,7 @@ fn main() {
     // Icons use their own textures: the block array holds only what blocks show.
     let mut icon_textures = Textures::new(assets.clone());
     let mut drawn = Vec::new();
+    let mut pictures = pictures::Pictures::default();
     for name in &items {
         let short = strip(name);
         let shown = ["item", "block"].iter().find_map(|k| language.get(format!("{k}.minecraft.{short}"))?.as_str());
@@ -742,7 +759,7 @@ fn main() {
         for v in held.poses.iter().flatten() {
             pack.extend_from_slice(&v.to_be_bytes());
         }
-        let special: Vec<(u16, [u8; 3])> = held.special.iter().filter_map(|(l, t, c)| Some((entities.model(&shapes, &assets, l, t, "Still")?, *c))).collect();
+        let special: Vec<(u16, [u8; 3])> = held.special.iter().filter_map(|(l, t, c)| Some((entities.model(&shapes, &assets, l, t)?, *c))).collect();
         if !special.is_empty() {
             // Entity models, in a block's place.
             pack.extend_from_slice(&[255, special.len() as u8]);
@@ -788,14 +805,23 @@ fn main() {
             _ => b'f',
         };
         pack.push(rarity);
-        let lines = attributes(c, &language);
-        pack.push(lines.len() as u8);
-        for l in &lines {
-            put_name(&mut pack, l);
+        let mut lines = attributes(c, &language);
+        if short == "spawner" {
+            let say = |k: &str| language[format!("block.minecraft.spawner.{k}")].as_str().unwrap_or("");
+            lines.extend([String::new(), format!("§7{}", say("desc1")), format!("§9 {}", say("desc2"))]);
         }
+        for lines in [about(short, c, &language), lines] {
+            pack.push(lines.len() as u8);
+            for l in &lines {
+                put_name(&mut pack, l);
+            }
+        }
+        pictures.recipe(&definition, &pictures::sides(&definition, &shapes, &mut models), &mut models, &mut pack);
+        // Some shine by themselves.
+        pack.push(u8::from(c["minecraft:enchantment_glint_override"] == Value::Bool(true)));
         drawn.push(icon);
     }
-    creative(&resources, &items, &mut pack);
+    creative(&resources, &items, &registries, &mut pack);
     let mut bodies = Vec::new();
     entities.write(&mut bodies);
     bodies.extend(more);
@@ -817,10 +843,12 @@ fn main() {
         pack.extend_from_slice(&(v.len() as u16).to_be_bytes());
         pack.extend_from_slice(v.as_bytes());
     }
-    let effects = registry(&registries, "minecraft:mob_effect");
-    pack.extend_from_slice(&(effects.len() as u32).to_be_bytes());
-    for e in &effects {
-        put_name(&mut pack, strip(e));
+    for list in ["minecraft:mob_effect", "minecraft:attribute"] {
+        let names = registry(&registries, list);
+        pack.extend_from_slice(&(names.len() as u32).to_be_bytes());
+        for n in &names {
+            put_name(&mut pack, strip(n));
+        }
     }
     // Which item each block is, and what statistics there are besides blocks', items' and mobs'.
     let block_names = registry(&registries, "minecraft:block");
@@ -897,7 +925,7 @@ fn main() {
     println!("{} states turn into others when used", turns.len());
     pack.extend_from_slice(&(turns.len() as u32).to_be_bytes());
     pack.extend(turns.iter().flatten());
-    let mut atlas = atlas::Atlas::new(&assets, &effects);
+    let mut atlas = atlas::Atlas::new(&assets, &registry(&registries, "minecraft:mob_effect"), &pictures);
     atlas.write(&assets, &drawn, &mut pack);
     let images = atlas::images(&assets, &mut pack);
     animations(&assets, &mut textures, &mut pack);
@@ -969,11 +997,57 @@ fn put_quad(pack: &mut Vec<u8>, q: &Quad) {
 
 /// The creative inventory's tabs: title, icon, where the tab is, and its plain items (those that are
 /// nothing but their kind).
-fn creative(resources: &Path, items: &[String], pack: &mut Vec<u8>) {
+fn creative(resources: &Path, items: &[String], registries: &Value, pack: &mut Vec<u8>) {
     let file = read_json(&resources.join("creative-inventory.json")).expect("creative-inventory.json");
+    let between = |s: &str, from: &str, to: char| -> Option<String> { Some(s.split(from).nth(1)?.split(to).next()?.to_string()) };
     let number = |stack: &str| -> Option<u16> {
-        let id = stack.split("id:\"").nth(1)?.split('"').next()?;
-        items.iter().position(|i| i == id).map(|i| i as u16)
+        let id = between(stack, "id:\"", '"')?;
+        items.iter().position(|i| *i == id).map(|i| i as u16)
+    };
+    let (potions, effects) = (registry(registries, "minecraft:potion"), registry(registries, "minecraft:mob_effect"));
+    // What makes a stack more than its item: a kind, and what it takes to make it again.
+    let more = |stack: &str| -> Option<Vec<u8>> {
+        // The item's own id comes last, after the components.
+        let Some((c, _)) = stack.rsplit_once("},count:") else { return Some(vec![0]) };
+        let named = |kind: u8, n: &str| {
+            let mut out = vec![kind];
+            put_name(&mut out, strip(n));
+            out
+        };
+        let digits = |s: &str| s.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u16>().ok();
+        Some(if c.contains("banner_patterns") {
+            let list: Vec<(String, String)> = c.split("{color:\"").skip(1).filter_map(|l| Some((l.split('"').next()?.to_string(), between(l, "pattern:\"", '"')?))).collect();
+            let mut out = vec![8, list.len() as u8];
+            for (color, pattern) in &list {
+                put_name(&mut out, color);
+                put_name(&mut out, pattern);
+            }
+            out
+        } else if let Some(p) = between(c, "potion:\"", '"') {
+            vec![1, potions.iter().position(|n| *n == p)? as u8]
+        } else if let Some(n) = between(c, "painting/variant\":\"", '"') {
+            named(2, &n)
+        } else if let Some(n) = c.split("flight_duration:").nth(1) {
+            vec![3, digits(n)? as u8]
+        } else if let Some(n) = between(c, "instrument\":\"", '"') {
+            named(4, &n)
+        } else if c.contains("suspicious_stew_effects") {
+            let effect = between(c, "id:\"", '"')?;
+            // An effect without a duration has the usual one.
+            let time = c.split("duration:").nth(1).map_or(Some(160), digits)?;
+            let mut out = vec![5, effects.iter().position(|n| *n == effect)? as u8];
+            out.extend_from_slice(&time.to_be_bytes());
+            out
+        } else if let Some(n) = c.split("ominous_bottle_amplifier\":").nth(1) {
+            vec![6, digits(n)? as u8]
+        } else if let Some(n) = c.split("stored_enchantments\":{\"").nth(1) {
+            let (name, level) = n.split_once("\":")?;
+            let mut out = named(7, name);
+            out.push(digits(level)? as u8);
+            out
+        } else {
+            return None;
+        })
     };
     let tabs: Vec<&Value> = file["tabs"].as_array().unwrap().iter().filter(|t| t["type"] != "HOTBAR" && t["id"] != "minecraft:op_blocks").collect();
     pack.extend_from_slice(&(tabs.len() as u32).to_be_bytes());
@@ -986,17 +1060,60 @@ fn creative(resources: &Path, items: &[String], pack: &mut Vec<u8>) {
             _ => 0,
         };
         pack.extend_from_slice(&[u8::from(t["row"] == "BOTTOM"), t["column"].as_u64().unwrap_or(0) as u8, kind]);
-        let mut list: Vec<u16> = Vec::new();
-        for stack in t["items"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if let Some(n) = number(stack).filter(|n| !stack.contains("components") && !list.contains(n)) {
-                list.push(n);
-            }
-        }
+        let list: Vec<(u16, Vec<u8>)> = t["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|s| {
+                let id = s.rsplit_once(",id:").map_or(s, |(_, id)| id);
+                Some((items.iter().position(|i| *i == id.trim_matches(['"', '}']))? as u16, more(s)?))
+            })
+            .collect();
         pack.extend_from_slice(&(list.len() as u16).to_be_bytes());
-        for n in list {
+        for (n, more) in list {
             pack.extend_from_slice(&n.to_be_bytes());
+            pack.extend(more);
         }
     }
+}
+
+/// The English words, with those that go by a new name (DeprecatedTranslationsInfo).
+fn language(assets: &Path) -> Value {
+    let mut words = read_json(&assets.join("lang/en_us.json")).expect("lang/en_us.json");
+    let old = read_json(&assets.join("lang/deprecated.json")).unwrap_or(Value::Null);
+    let all = words.as_object_mut().unwrap();
+    for k in old["removed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        all.remove(k);
+    }
+    for (from, to) in old["renamed"].as_object().into_iter().flatten() {
+        if let (Some(v), Some(to)) = (all.remove(from), to.as_str()) {
+            all.insert(to.into(), v);
+        }
+    }
+    words
+}
+
+/// What an item's box says first, whatever the stack has.
+fn about(item: &str, c: &Value, language: &Value) -> Vec<String> {
+    let say = |k: &str| language[k].as_str().unwrap_or("").to_string();
+    if item.ends_with("_smithing_template") {
+        let kind = if item.starts_with("netherite_upgrade") { "netherite_upgrade" } else { "armor_trim" };
+        let part = |k: &str| say(&format!("item.minecraft.smithing_template.{k}"));
+        return vec![
+            format!("§7{}", say("item.minecraft.smithing_template")),
+            String::new(),
+            format!("§7{}", part("applies_to")),
+            format!("§9 {}", part(&format!("{kind}.applies_to"))),
+            format!("§7{}", part("ingredients")),
+            format!("§9 {}", part(&format!("{kind}.ingredients"))),
+        ];
+    }
+    if item == "disc_fragment_5" {
+        return vec![format!("§7{}", say("item.minecraft.disc_fragment_5.desc"))];
+    }
+    let song = &c["minecraft:jukebox_playable"];
+    song.as_str().or_else(|| song["song"].as_str()).map(|s| format!("§7{}", say(&format!("jukebox_song.{}", s.replace(':', "."))))).into_iter().collect()
 }
 
 /// Textures that move: their frames become layers of their own. For each: its layer, and the layers

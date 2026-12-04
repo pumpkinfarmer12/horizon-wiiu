@@ -1,7 +1,9 @@
 //! Items and blocks as things in the world: in a hand, lying about, falling.
 
 use crate::draw::{Draw, Img, Mode, Vertex};
+use crate::glint;
 use crate::math::Place;
+use crate::mobs::{Paint, skin_at, still_turned};
 use crate::pack::{Interface, Item, Models, Quad, Shape};
 use crate::ui::letters;
 
@@ -21,6 +23,8 @@ pub enum Where {
     Fixed,
     /// As it is made.
     Plain,
+    /// A spyglass at the eye.
+    Head,
 }
 
 /// Minecraft's two lamps over things (Lighting), and how bright a side that looks along `n` is.
@@ -48,29 +52,26 @@ fn posed(p: &[f32; 9]) -> Place {
 }
 
 /// Put to an item's number: it is enchanted.
-pub const GLINT: i32 = 1 << 20;
-
-/// How the sheen on enchanted things comes and goes along them, 0 to 1 (a wave that moves).
-fn sheen(along: f32, age: f32) -> f32 {
-    let t = (along * 0.11 + age * 0.022).fract();
-    (1.0 - (t * 2.0 - 1.0).abs() * 3.0).max(0.0)
-}
+pub const GLINT: i32 = 1 << 12;
 
 /// Where the moving textures are: layers on from their own.
 pub type Moving = [f32; crate::terrain::MOVING];
 
 /// Draws an item at `place`. `turn` takes its directions to the world's, where the lamps are.
 #[allow(clippy::too_many_arguments)]
-pub fn item(draw: &mut Draw, items: &[Item], atlas: &Interface, models: &Models, moving: &Moving, id: i32, at: Where, place: &Place, turn: &Place, light: [f32; 3]) {
-    let (id, shines) = (id & (GLINT - 1), id & GLINT != 0);
+pub fn item(draw: &mut Draw, items: &[Item], models: &Models, moving: &Moving, id: i32, at: Where, place: &Place, turn: &Place, light: [f32; 3]) {
+    let look = crate::look::get(id);
+    let (whole, id, shines) = (id, crate::look::item(id), id & GLINT != 0);
     let Some(item) = usize::try_from(id).ok().and_then(|i| items.get(i)) else { return };
     let flat_item = matches!(item.shape, Shape::Flat(_));
     let place = place.mul(&match at {
         Where::Fixed if flat_item => posed(&[0.0, 180.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
         Where::Fixed => posed(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5]),
         Where::Plain => Place::moved(-0.5, -0.5, -0.5),
+        Where::Head => posed(&[90.0, 0.0, 0.0, 0.0, 0.0, -16.0, 1.6, 1.6, 1.6]),
         _ => posed(&item.poses[at as usize]),
     });
+    let mark = draw.mark();
     match &item.shape {
         Shape::Block(quads) => {
             block_sides(draw, quads.iter().map(|(q, t)| (q, *t)), models, moving, &place, turn, light);
@@ -79,33 +80,34 @@ pub fn item(draw: &mut Draw, items: &[Item], atlas: &Interface, models: &Models,
             let place = place.mul(own);
             for (m, tint) in list {
                 let light = std::array::from_fn(|i| light[i] * f32::from(tint[i]) / 255.0);
-                crate::entities::bare_turned(models, *m, &place, turn, light, draw);
+                let Some(body) = models.bodies.get(*m as usize) else { continue };
+                let mut paint = Paint::lit(light);
+                if *m == models.head
+                    && let Some(skin) = look.as_ref().and_then(|l| l.skin)
+                {
+                    paint = paint.moved(skin_at(&models.wardrobe, 0), skin_at(&models.wardrobe, skin.number()));
+                }
+                still_turned(body, &place, turn, &paint, None, draw);
             }
-        }
-        Shape::Flat(mask) => {
-            flat(draw, mask, atlas, id as u32, &place, turn, light);
-            if shines {
-                // Bands of light running over the picture, front and back.
-                let per_row = atlas.width / 32;
-                let (u0, v0) = ((id as u32 % per_row * 32) as f32, (atlas.icons_y + id as u32 / per_row * 32) as f32);
-                let age = draw.age();
-                for z in [7.45 / 16.0, 8.55 / 16.0] {
-                    for n in 0..8 {
-                        let (a, b) = (n as f32 * 2.0, n as f32 * 2.0 + 2.0);
-                        let at = |x: f32, y: f32| {
-                            let s = sheen(x + y, age);
-                            let c = [(64.0 * s) as u8, (33.0 * s) as u8, (110.0 * s) as u8, 255];
-                            Vertex::of(place.point([x / 16.0, 1.0 - y / 16.0, z]), u0 + x * 2.0, v0 + y * 2.0, c)
-                        };
-                        for m in 0..4 {
-                            let (c, d) = (m as f32 * 4.0, m as f32 * 4.0 + 4.0);
-                            let q = [at(a, d), at(b, d), at(b, c), at(a, c)];
-                            draw.quad(Img::Atlas, Mode::Glint, q);
-                        }
+            // A banner's patterns, and a shield's on its ground.
+            if let Some(l) = look.as_ref().filter(|l| !l.patterns.is_empty() || l.dye.is_some()) {
+                let shield = item.key.starts_with("shield");
+                let ground = shield.then(|| [("shield_base", [255; 3]), ("base", l.dye.unwrap_or([255; 3]))]);
+                if shield || item.key.ends_with("_banner") {
+                    for (name, c) in ground.into_iter().flatten().chain(l.patterns.iter().map(|(n, c)| (n.trim_start_matches("minecraft:"), *c))) {
+                        let Some(body) = models.patterns.get(name).and_then(|m| models.bodies.get(m[if shield { 2 } else { 0 }] as usize)) else { continue };
+                        let light = std::array::from_fn(|i| light[i] * f32::from(c[i]) / 255.0);
+                        still_turned(body, &place, turn, &Paint::lit(light), None, draw);
                     }
                 }
             }
         }
+        Shape::Flat(mask) => {
+            flat(draw, mask, whole, &place, turn, light);
+        }
+    }
+    if shines {
+        draw.sheen(mark, if matches!(item.shape, Shape::Body(..)) { glint::ENTITY } else { glint::ITEM });
     }
 }
 
@@ -141,32 +143,37 @@ pub fn block_sides<'a>(draw: &mut Draw, quads: impl Iterator<Item = (&'a Quad, [
 }
 
 /// A picture a pixel thick (ItemModelGenerator): its front and back, and a side wherever a pixel ends.
-fn flat(draw: &mut Draw, mask: &[u16; 16], atlas: &Interface, id: u32, place: &Place, turn: &Place, light: [f32; 3]) {
-    let per_row = atlas.width / 32;
-    let (u0, v0) = ((id % per_row * 32) as f32, (atlas.icons_y + id / per_row * 32) as f32);
+/// `id` with its look; the mask has as many lines as the picture has texels.
+fn flat(draw: &mut Draw, mask: &[u16; 16], id: i32, place: &Place, turn: &Place, light: [f32; 3]) {
+    let [u0, v0, wide] = crate::pictures::at(id);
+    let fine = crate::pictures::fine(crate::look::item(id));
+    // Texels, and how much of the image each is.
+    let n = if fine.is_some() { 32 } else { 16 };
+    let (side_of, texel) = (n as f32, wide / n as f32);
     let (back, front) = (7.5 / 16.0, 8.5 / 16.0);
     let colors = shades(place, turn).map(|s| lit(light, s));
     let mut side = |p: [[f32; 3]; 4], uv: [[f32; 2]; 4], way: usize| {
         let c = colors[way];
-        let v = std::array::from_fn(|i| Vertex::of(place.point(p[i]), u0 + uv[i][0] * 2.0, v0 + uv[i][1] * 2.0, c));
+        let v = std::array::from_fn(|i| Vertex::of(place.point(p[i]), u0 + uv[i][0] * texel, v0 + uv[i][1] * texel, c));
         draw.quad(Img::Atlas, Mode::Solid, v);
     };
-    let whole = [[0.05, 15.95], [15.95, 15.95], [15.95, 0.05], [0.05, 0.05]];
+    let (low, high) = (0.05, side_of - 0.05);
+    let whole = [[low, high], [high, high], [high, low], [low, low]];
     side([[0.0, 0.0, front], [1.0, 0.0, front], [1.0, 1.0, front], [0.0, 1.0, front]], whole, 4);
     side([[0.0, 0.0, back], [1.0, 0.0, back], [1.0, 1.0, back], [0.0, 1.0, back]], whole, 5);
-    let there = |x: i32, y: i32| (0..16).contains(&x) && (0..16).contains(&y) && mask[y as usize] >> x & 1 != 0;
+    let there = |x: i32, y: i32| (0..n).contains(&x) && (0..n).contains(&y) && fine.map_or_else(|| u32::from(mask[y as usize]), |f| f[y as usize]) >> x & 1 != 0;
     // Along each line between pixels, runs where one side has a pixel and the other doesn't.
-    for line in 0..16 {
+    for line in 0..n {
         for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
             let mut k = 0;
-            while k < 16 {
+            while k < n {
                 let (x, y) = if dx == 0 { (k, line) } else { (line, k) };
                 if !there(x, y) || there(x + dx, y + dy) {
                     k += 1;
                     continue;
                 }
                 let start = k;
-                while k < 16 {
+                while k < n {
                     let (x, y) = if dx == 0 { (k, line) } else { (line, k) };
                     if !there(x, y) || there(x + dx, y + dy) {
                         break;
@@ -175,12 +182,12 @@ fn flat(draw: &mut Draw, mask: &[u16; 16], atlas: &Interface, id: u32, place: &P
                 }
                 let (a, b, mid) = (start as f32, k as f32, line as f32 + 0.5);
                 if dx == 0 {
-                    let y = 1.0 - (line + i32::from(dy > 0)) as f32 / 16.0;
-                    let p = [[a / 16.0, y, back], [b / 16.0, y, back], [b / 16.0, y, front], [a / 16.0, y, front]];
+                    let y = 1.0 - (line + i32::from(dy > 0)) as f32 / side_of;
+                    let p = [[a / side_of, y, back], [b / side_of, y, back], [b / side_of, y, front], [a / side_of, y, front]];
                     side(p, [[a, mid], [b, mid], [b, mid], [a, mid]], usize::from(dy > 0));
                 } else {
-                    let x = (line + i32::from(dx > 0)) as f32 / 16.0;
-                    let p = [[x, 1.0 - a / 16.0, back], [x, 1.0 - b / 16.0, back], [x, 1.0 - b / 16.0, front], [x, 1.0 - a / 16.0, front]];
+                    let x = (line + i32::from(dx > 0)) as f32 / side_of;
+                    let p = [[x, 1.0 - a / side_of, back], [x, 1.0 - b / side_of, back], [x, 1.0 - b / side_of, front], [x, 1.0 - a / side_of, front]];
                     side(p, [[mid, a], [mid, b], [mid, b], [mid, a]], if dx > 0 { 2 } else { 3 });
                 }
             }

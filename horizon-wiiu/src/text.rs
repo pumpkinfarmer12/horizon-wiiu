@@ -98,6 +98,14 @@ pub fn rich(tag: &Tag, words: &Words) -> String {
     if out.matches('§').count() == out.matches("§r").count() { out.replace("§r", "") } else { out }
 }
 
+/// As [`rich`], in a colour and perhaps italics where it says nothing else.
+pub fn rich_in(tag: &Tag, words: &Words, color: char, italic: bool) -> String {
+    let style = Style { color: format!("§{color}"), on: [false, italic, false, false, false], ..Style::default() };
+    let mut out = style.codes();
+    append(tag, words, &style, &mut out, 0, &mut Vec::new());
+    out
+}
+
 /// As [`rich`], with a code before everything that can be pressed or pointed at ([`mark`]).
 pub fn marked(tag: &Tag, words: &Words, marks: &mut Vec<Pressed>) -> String {
     let mut out = String::new();

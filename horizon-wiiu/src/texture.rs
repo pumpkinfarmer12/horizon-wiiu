@@ -177,6 +177,11 @@ impl ImageTexture {
         ImageTexture { texture: t, sampler, size: (width, height) }
     }
 
+    /// Its texels run into each other.
+    pub fn soften(&mut self) {
+        unsafe { sampler::init_sampler(&mut self.sampler, TexClampMode::Wrap, TexXYFilterMode::Linear) };
+    }
+
     /// Writes pixels into it, `w` wide.
     pub fn put(&self, x: u32, y: u32, w: u32, pixels: &[u8]) {
         let s = &self.texture.surface;

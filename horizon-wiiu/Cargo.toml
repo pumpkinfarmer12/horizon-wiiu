@@ -14,6 +14,9 @@ publish = false
 cafe-sys = "=0.3.1"
 # The Minecraft protocol and chunk payloads, from Horizon (see vendor/horizon/README.md).
 horizon-protocol = { path = "../vendor/horizon/crates/horizon-protocol" }
+# How mobs move, from Horizon's client.
+horizon-mobs = { path = "../vendor/horizon/crates/horizon-mobs" }
+glam = "0.33"
 # What the standard library for the Wii U leaves to the program.
 horizon-cafe = { path = "../vendor/horizon/crates/horizon-cafe" }
 # NBT, for the dimension types in the server's registry data.

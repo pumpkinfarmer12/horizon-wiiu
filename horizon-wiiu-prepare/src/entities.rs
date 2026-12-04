@@ -6,6 +6,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use horizon_mobs::Key;
+
 use crate::species::SPECIES;
 use crate::{read_rgba, strip};
 
@@ -13,21 +15,6 @@ pub const WIDTH: usize = 2048;
 
 /// What armour is made of, in the app's order.
 pub const ARMOUR: [&str; 8] = ["leather", "copper", "chainmail", "iron", "gold", "diamond", "netherite", "turtle_scute"];
-
-// How a part moves, as the app reads it.
-const STILL: u8 = 0;
-const HEAD: u8 = 1;
-/// Swings with the walk: this way, or the other.
-const LEG: u8 = 2;
-const LEG_OPPOSITE: u8 = 3;
-const ARM: u8 = 4;
-const ARM_OPPOSITE: u8 = 5;
-/// Held out in front.
-const ARM_FORWARD: u8 = 6;
-/// The middle of something that stands like a person: it bends when sneaking.
-const BODY: u8 = 7;
-/// An armour stand's, which never turns.
-const PLATE: u8 = 8;
 
 /// How a kind of entity stands, as the app reads it.
 const LIVING: u8 = 0;
@@ -39,20 +26,30 @@ const ARROW: u8 = 3;
 const DRAGON: u8 = 4;
 /// An item's picture, always towards the eye.
 const THROWN: u8 = 5;
-/// Turned by its yaw and pitch.
+/// Just as it is made.
 const FLOATS: u8 = 6;
+/// A wind charge, which turns by itself.
+const WIND_CHARGE: u8 = 7;
+const BULLET: u8 = 8;
+const SKULL: u8 = 9;
+const CRYSTAL: u8 = 10;
+const FANGS: u8 = 11;
+const CUSHION: u8 = 12;
+const SPIT: u8 = 13;
 
-/// Players' skins: the game's own (DefaultPlayerSkin's order), then room for fetched ones, on the wide
-/// model and then on the slim one.
+/// Players' skins: the game's own (DefaultPlayerSkin's order, slim and then wide), then room for fetched ones.
 const OWN_SKINS: [&str; 9] = ["alex", "ari", "efe", "kai", "makena", "noor", "steve", "sunny", "zuri"];
-pub const FETCHED: usize = 48;
-pub const SKINS: usize = 18 + FETCHED * 2;
+pub const FETCHED: usize = 160;
+pub const CAPES: usize = 48;
 
-/// A skin's texture, and whether it is for the slim model.
-pub fn skin(i: usize) -> (String, bool) {
+/// Armour with a trim, coloured by the app as somebody comes along who wears it.
+pub const TRIMMED: usize = 32;
+
+/// A skin's texture.
+fn skin(i: usize) -> String {
     match i {
-        0..18 => (format!("entity/player/{}/{}", if i < 9 { "slim" } else { "wide" }, OWN_SKINS[i % 9]), i < 9),
-        _ => (format!("fetched{}", (i - 18) % FETCHED), i - 18 >= FETCHED),
+        0..18 => format!("entity/player/{}/{}", if i < 9 { "slim" } else { "wide" }, OWN_SKINS[i % 9]),
+        _ => format!("room64x64 {}", i - 18),
     }
 }
 
@@ -64,10 +61,10 @@ const THIRD: u8 = 3;
 const SKIN: u8 = 4;
 /// By the item on its body, each model with its item's number.
 const BODY_ITEM: u8 = 5;
-/// Three a variant: wild, tame, angry.
-const WOLF: u8 = 6;
-/// A panda's two genes.
-const GENE: u8 = 7;
+/// By what it is up to or has been through: the app knows each kind's list.
+const STATE: u8 = 6;
+/// By how broken it or its armour is: not, a little, more, nearly.
+const CRACKS: u8 = 7;
 
 // What a layer is dyed like.
 const WHITE: u8 = 0;
@@ -75,6 +72,13 @@ const COLOR: u8 = 1;
 const WOOL: u8 = 2;
 const SECOND_DYE: u8 = 3;
 const THIRD_DYE: u8 = 4;
+/// What is on its body: its dye, or leather's own brown.
+const LEATHER: u8 = 5;
+// A warden's, which come and go.
+const SPOTS: u8 = 6;
+const OTHER_SPOTS: u8 = 7;
+const TENDRILS: u8 = 8;
+const HEART: u8 = 9;
 
 // When a layer shows.
 const ALWAYS: u8 = 0;
@@ -83,11 +87,29 @@ const UNSHEARED: u8 = 2;
 const SADDLED: u8 = 3;
 const HAS_JOB: u8 = 4;
 const DYED: u8 = 5;
+/// A charged creeper, a wither that can't be shot.
+const POWERED: u8 = 6;
+/// A happy ghast that holds on to others.
+const ROPES: u8 = 7;
+const EYES: u8 = 8;
+/// A sulfur cube with nothing in it.
+const EMPTY: u8 = 9;
+/// Always, but without the hat if there is another over it: each model has its hat's kind with it.
+const HATTED: u8 = 10;
+/// A trader's llama's, unless it has a carpet.
+const BARE: u8 = 11;
 
 // How it shines.
 const LIT: u8 = 0;
 const GLOWS: u8 = 1;
 const SEE_THROUGH: u8 = 2;
+/// Added to what is there, and goes round: both ways, or a wither's way. The texture is there twice each way.
+const SWIRL: u8 = 3;
+const WITHER_SWIRL: u8 = 4;
+/// Seen through, and goes round.
+const WIND: u8 = 5;
+/// Glows, as much as its tint says.
+const FAINT: u8 = 6;
 
 /// Registries whose order the server has, with the names in ours.
 pub const REGISTRIES: [(&str, &[&str]); 7] = [
@@ -144,6 +166,8 @@ pub struct Entities {
     places: HashMap<String, Option<[usize; 4]>>,
     pub image: Vec<u8>,
     shelf: (usize, usize, usize),
+    /// Models with a person's armour: what the layers' names begin with.
+    wearers: Vec<String>,
     pub missing: Vec<String>,
 }
 
@@ -157,8 +181,16 @@ impl Entities {
         if let Some(p) = self.places.get(name) {
             return *p;
         }
-        // Room for a skin that is fetched later.
-        let file = if name.starts_with("fetched") { Some((vec![0; 64 * 64 * 4], 64)) } else { read_rgba(&assets.join(format!("textures/{name}.png"))) };
+        // Room for what comes later: a skin, a cape.
+        let room = name.strip_prefix("room").and_then(|n| n.split(' ').next()?.split_once('x')).and_then(|(w, h)| Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?)));
+        let file = match (room, name.strip_prefix("twice ")) {
+            (Some((w, h)), _) => Some((vec![0; w * h * 4], w)),
+            (_, Some(n)) => read_rgba(&assets.join(format!("textures/{n}.png"))).map(|(px, w)| {
+                let rows = px.chunks_exact(w * 4).flat_map(|r| [r, r]).flatten().copied().collect::<Vec<u8>>();
+                ([rows.clone(), rows].concat(), w * 2)
+            }),
+            _ => read_rgba(&assets.join(format!("textures/{name}.png"))),
+        };
         let place = file.map(|(px, w)| {
             let h = px.len() / 4 / w;
             let (mut x, mut y, mut tall) = self.shelf;
@@ -178,36 +210,46 @@ impl Entities {
         place
     }
 
-    /// The number of a model with a texture; none if either is missing. `family` is how it moves.
-    /// UVs are texels of the image times 16: the app divides by its size.
-    pub fn model(&mut self, all: &Value, assets: &Path, layer: &str, texture: &str, family: &str) -> Option<u16> {
-        self.posed_as(all, assets, layer, texture, family, &[], "")
+    /// The number of a model with a texture; none if either is missing. UVs are texels of the image times 16: the
+    /// app divides by its size.
+    pub fn model(&mut self, all: &Value, assets: &Path, layer: &str, texture: &str) -> Option<u16> {
+        self.posed(all, assets, layer, texture, &[], "")
     }
 
     /// A model with some of its parts' places changed: part, which of its nine numbers, the number.
     pub fn posed(&mut self, all: &Value, assets: &Path, layer: &str, texture: &str, poses: &[(&str, usize, f64)], name: &str) -> Option<u16> {
-        self.posed_as(all, assets, layer, texture, "Still", poses, name)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn posed_as(&mut self, all: &Value, assets: &Path, layer: &str, texture: &str, family: &str, poses: &[(&str, usize, f64)], name: &str) -> Option<u16> {
         let key = (format!("{layer}{name}"), texture.to_string());
         if let Some(m) = self.index.get(&key) {
             return *m;
         }
         let made = all.get(format!("minecraft:{layer}")).and_then(|root| {
             let place = self.texture(assets, texture)?;
+            // Half of the texture that is there twice.
+            let place = if texture.starts_with("twice ") { [place[0], place[1], place[2] / 2, place[3] / 2] } else { place };
             let mut parts = Vec::new();
-            flatten(root, "", 255, family, &mut parts);
+            // (ModelPart.createPartLookup calls it that.)
+            flatten(root, "root", 255, &mut parts);
             self.models.extend_from_slice(&(parts.len() as u16).to_be_bytes());
-            for (part, parent, anim, called) in parts {
-                self.models.extend_from_slice(&[parent, anim]);
+            for (part, parent, called) in parts {
+                self.models.extend_from_slice(&Key::from(called).0.to_be_bytes());
+                self.models.push(parent);
                 for (i, v) in part["pose"].as_array()?.iter().enumerate() {
                     let v = poses.iter().find(|p| p.0 == called && p.1 == i).map_or(v.as_f64()?, |p| p.2);
                     self.models.extend_from_slice(&(v as f32).to_be_bytes());
                 }
                 let (polygons, normals) = (part["polygons"].as_array()?, part["normals"].as_array()?);
-                self.models.extend_from_slice(&(polygons.len() as u16).to_be_bytes());
+                // Where a side can be seen through, the far sides' insides show.
+                let clear = |p: &Value| {
+                    let at = |i: usize, w: usize| {
+                        let l = p.as_array().into_iter().flatten().map(|c| c[3 + i].as_f64().unwrap_or(0.0) * w as f64);
+                        let (a, b) = l.fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)));
+                        (a.round().max(0.0) as usize, (b.round().max(0.0) as usize).min(w))
+                    };
+                    let ((u0, u1), (v0, v1)) = (at(0, place[2]), at(1, place[3]));
+                    (v0..v1).any(|v| (u0..u1).any(|u| self.image[((place[1] + v) * WIDTH + place[0] + u) * 4 + 3] < 26))
+                };
+                let open = polygons.iter().any(clear);
+                self.models.extend_from_slice(&(polygons.len() as u16 | if open { 0x8000 } else { 0 }).to_be_bytes());
                 for (p, n) in polygons.iter().zip(normals) {
                     let corners: Vec<[f64; 5]> = p.as_array()?.iter().map(|c| std::array::from_fn(|i| c[i].as_f64().unwrap_or(0.0))).collect();
                     let middle: [f64; 2] = std::array::from_fn(|i| corners.iter().map(|c| c[3 + i]).sum::<f64>() / corners.len() as f64);
@@ -241,7 +283,6 @@ impl Entities {
     pub fn describe(&mut self, all: &Value, assets: &Path, name: &str, item: &dyn Fn(&str) -> Option<u16>) -> Vec<u8> {
         let short = strip(name);
         let mut stands = LIVING;
-        let mut family = "Still";
         let mut start = [0u8; 4];
         // The slot of its data, and what it is: see the app's `Says`.
         let mut slots: Vec<(u8, u8)> = Vec::new();
@@ -249,12 +290,14 @@ impl Entities {
         let mut baby: Vec<Layer> = Vec::new();
         let there = |t: &str| assets.join(format!("textures/{t}.png")).exists();
         let has = |m: &str| all.get(format!("minecraft:{m}")).is_some();
-        if let Some((_, model, texture, moves)) = SPECIES.iter().find(|s| s.0 == short) {
-            family = moves;
+        // The models with armour that fits it, grown and small.
+        let mut wears = [255u8; 2];
+        if let Some((_, model, texture)) = SPECIES.iter().find(|s| s.0 == short) {
             grown.push(Layer::one(model, texture));
             if has(&format!("{model}_baby#main")) && there(&format!("{texture}_baby")) {
                 baby.push(Layer::one(&format!("{model}_baby"), &format!("{texture}_baby")));
             }
+            wears = [model.to_string(), format!("{model}_baby")].map(|m| self.wearer(&has, &m));
         }
         // MobRenderers' own textures and layers (Horizon's `mobs/render.rs`), in the slots of
         // `remote_mob_data.rs`.
@@ -274,11 +317,16 @@ impl Entities {
                 for (list, b) in [(&mut grown, ""), (&mut baby, "_baby")] {
                     let files = names(1).map(|n| if n == "pale" { "wolf".to_string() } else { format!("wolf_{n}") });
                     *list = vec![
-                        Layer::each(WOLF, &format!("wolf{b}"), files.flat_map(|f| ["", "_tame", "_angry"].map(|s| format!("entity/wolf/{f}{s}{b}")))),
+                        Layer::each(STATE, &format!("wolf{b}"), files.flat_map(|f| ["", "_tame", "_angry"].map(|s| format!("entity/wolf/{f}{s}{b}")))),
                         Layer::over(&format!("wolf{b}#main"), &format!("entity/wolf/wolf_collar{b}")).when(TAME).tint(COLOR),
                     ];
                 }
-                grown.push(Layer { pick: BODY_ITEM, list: item("wolf_armor").map(|i| ("wolf_armor#main".into(), "entity/equipment/wolf_body/armadillo_scute".into(), i)).into_iter().collect(), ..Layer::one("", "") });
+                for (texture, tint) in [("armadillo_scute", WHITE), ("armadillo_scute_overlay", LEATHER)] {
+                    let list = item("wolf_armor").map(|i| ("wolf_armor#main".into(), format!("entity/equipment/wolf_body/{texture}"), i));
+                    grown.push(Layer { pick: BODY_ITEM, tint, list: list.into_iter().collect(), ..Layer::one("", "") });
+                }
+                let cracks = ["", "low", "medium", "high"].map(|n| if n.is_empty() { String::new() } else { format!("entity/wolf/wolf_armor_crackiness_{n}") });
+                grown.push(Layer::each(CRACKS, "wolf_armor", cracks));
                 (start, slots) = ([0, 0, 0, 14], vec![(23, 0x21), (18, 4), (21, 3)]);
             }
             "frog" => (grown, slots) = (vec![Layer::each(VARIANT, "frog", climate("frog", "", 2))], vec![(18, 0x22)]),
@@ -317,8 +365,8 @@ impl Entities {
             }
             "rabbit" => {
                 for (list, b) in [(&mut grown, ""), (&mut baby, "_baby")] {
-                    let names = ["brown", "white", "black", "white_splotched", "gold", "salt"];
-                    *list = vec![Layer::each(VARIANT, &format!("rabbit{b}"), names.map(|n| format!("entity/rabbit/rabbit_{n}{b}")))];
+                    let names = ["brown", "white", "black", "white_splotched", "gold", "salt", "caerbannog", "toast"];
+                    *list = vec![Layer::each(STATE, &format!("rabbit{b}"), names.map(|n| format!("entity/rabbit/rabbit_{n}{b}")))];
                 }
                 slots = vec![(18, 1)];
             }
@@ -339,20 +387,21 @@ impl Entities {
                 let carpets = crate::fixtures::DYES.iter().filter_map(|(d, _)| Some(("llama#decor".to_string(), format!("entity/equipment/llama_body/{d}"), item(&format!("{d}_carpet"))?)));
                 grown.push(Layer { pick: BODY_ITEM, list: carpets.collect(), ..Layer::one("", "") });
                 if short == "trader_llama" {
-                    grown.push(Layer::over("llama#decor", "entity/equipment/llama_body/trader_llama"));
+                    grown.push(Layer::over("llama#decor", "entity/equipment/llama_body/trader_llama").when(BARE));
+                    baby.push(Layer::over("llama_baby#decor", "entity/equipment/llama_body/trader_llama_baby"));
                 }
                 slots = vec![(21, 1)];
             }
             "fox" => {
                 for (list, b) in [(&mut grown, ""), (&mut baby, "_baby")] {
-                    *list = vec![Layer::each(VARIANT, &format!("fox{b}"), ["", "_snow"].map(|n| format!("entity/fox/fox{n}{b}")))];
+                    *list = vec![Layer::each(STATE, &format!("fox{b}"), ["", "_snow", "_sleep", "_snow_sleep"].map(|n| format!("entity/fox/fox{n}{b}")))];
                 }
                 slots = vec![(18, 1)];
             }
             "panda" => {
                 let genes = ["normal", "lazy", "worried", "playful", "brown", "weak", "aggressive"];
-                grown = vec![Layer::each(GENE, "panda", genes.map(|g| if g == "normal" { "entity/panda/panda".into() } else { format!("entity/panda/panda_{g}") }))];
-                baby = vec![Layer::each(GENE, "panda_baby", genes.map(|g| if g == "normal" { "entity/panda/panda_baby".into() } else { format!("entity/panda/{g}_panda_baby") }))];
+                grown = vec![Layer::each(STATE, "panda", genes.map(|g| if g == "normal" { "entity/panda/panda".into() } else { format!("entity/panda/panda_{g}") }))];
+                baby = vec![Layer::each(STATE, "panda_baby", genes.map(|g| if g == "normal" { "entity/panda/panda_baby".into() } else { format!("entity/panda/{g}_panda_baby") }))];
                 slots = vec![(21, 1), (22, 11)];
             }
             "horse" => {
@@ -363,11 +412,6 @@ impl Entities {
                         Layer::each(SECOND, &model, ["", "white", "whitefield", "whitedots", "blackdots"].map(|n| if n.is_empty() { String::new() } else { format!("entity/horse/horse_markings_{n}{b}") })),
                     ];
                 }
-                let armour = ["leather", "copper", "iron", "golden", "diamond", "netherite"].iter().filter_map(|m| {
-                    let file = if *m == "golden" { "gold" } else { m };
-                    Some(("horse_armor#main".to_string(), format!("entity/equipment/horse_body/{file}"), item(&format!("{m}_horse_armor"))?))
-                });
-                grown.push(Layer { pick: BODY_ITEM, list: armour.collect(), ..Layer::one("", "") });
                 slots = vec![(19, 6)];
             }
             "tropical_fish" => {
@@ -408,24 +452,83 @@ impl Entities {
                 let types = ["desert", "jungle", "plains", "savanna", "snow", "swamp", "taiga"];
                 let jobs = ["", "armorer", "butcher", "cartographer", "cleric", "farmer", "fisherman", "fletcher", "leatherworker", "librarian", "mason", "nitwit", "shepherd", "toolsmith", "weaponsmith"];
                 let file = |g: &str, n: &str| if n.is_empty() { String::new() } else { format!("{folder}/{g}/{n}") };
-                grown.push(Layer::each(VARIANT, short, types.map(|t| file("type", t))));
-                grown.push(Layer::each(SECOND, short, jobs.map(|t| file("profession", t))));
+                // VillagerMetadataSection: what hat each has, 1 half a hat, 2 a whole one.
+                let hats = |mut l: Layer| {
+                    for m in &mut l.list {
+                        let data = crate::read_json(&assets.join(format!("textures/{}.png.mcmeta", m.1)));
+                        m.2 = data.and_then(|d| ["none", "partial", "full"].iter().position(|h| d["villager"]["hat"] == *h)).unwrap_or(0) as u16;
+                    }
+                    l
+                };
+                grown.push(hats(Layer::each(VARIANT, short, types.map(|t| file("type", t)))).when(HATTED));
+                grown.push(hats(Layer::each(SECOND, short, jobs.map(|t| file("profession", t)))));
                 grown.push(Layer::each(THIRD, short, ["stone", "iron", "gold", "emerald", "diamond"].map(|t| file("profession_level", t))).when(HAS_JOB));
                 baby.push(Layer::each(VARIANT, &format!("{short}_baby"), types.map(|t| file("baby", t))));
                 (start, slots) = ([2, 0, 0, 0], vec![(if short == "villager" { 19 } else { 20 }, 7)]);
             }
             "slime" => {
                 grown.push(Layer::over("slime#outer", "entity/slime/slime").shine(SEE_THROUGH));
-                slots = vec![(18, 9)];
             }
-            "magma_cube" | "sulfur_cube" => slots = vec![(18, 9)],
-            "phantom" => {
-                grown.push(Layer::over("phantom#main", "entity/phantom/phantom_eyes").shine(GLOWS));
-                slots = vec![(16, 9)];
+            "sulfur_cube" => {
+                // What is in it shows through.
+                let inner = |b: &str| Layer::over(&format!("sulfur_cube{b}#inner"), &format!("entity/sulfur_cube/sulfur_cube_inner{b}")).when(EMPTY);
+                let outer = |b: &str| Layer::one(&format!("sulfur_cube{b}"), &format!("entity/sulfur_cube/sulfur_cube_outer{b}")).shine(SEE_THROUGH);
+                (grown, baby) = (vec![inner(""), outer("")], vec![inner("_small"), outer("_small")]);
             }
+            "phantom" => grown.push(Layer::over("phantom#main", "entity/phantom/phantom_eyes").shine(GLOWS)),
             "spider" | "cave_spider" => grown.push(Layer::over(&format!("{short}#main"), "entity/spider/spider_eyes").shine(GLOWS)),
             "enderman" => grown.push(Layer::over("enderman#main", "entity/enderman/enderman_eyes").shine(GLOWS)),
-            "breeze" => grown.push(Layer::over("breeze#eyes", "entity/breeze/breeze_eyes").shine(GLOWS)),
+            "breeze" => {
+                grown.push(Layer::over("breeze#wind", "twice entity/breeze/breeze_wind").shine(WIND));
+                grown.push(Layer::over("breeze#eyes", "entity/breeze/breeze_eyes").shine(GLOWS));
+            }
+            "bee" => {
+                for (list, b) in [(&mut grown, ""), (&mut baby, "_baby")] {
+                    *list = vec![Layer::each(STATE, &format!("bee{b}"), ["", "_angry", "_nectar", "_angry_nectar"].map(|n| format!("entity/bee/bee{n}{b}")))];
+                }
+            }
+            "ghast" => grown = vec![Layer::each(STATE, "ghast", ["", "_shooting"].map(|n| format!("entity/ghast/ghast{n}")))],
+            "vex" => grown = vec![Layer::each(STATE, "vex", ["", "_charging"].map(|n| format!("entity/illager/vex{n}")))],
+            "wither" => {
+                grown = vec![
+                    Layer::each(STATE, "wither", ["", "_invulnerable"].map(|n| format!("entity/wither/wither{n}"))),
+                    Layer::over("wither#armor", "twice entity/wither/wither_armor").when(POWERED).shine(WITHER_SWIRL),
+                ];
+            }
+            "creeper" => grown.push(Layer::over("creeper#armor", "twice entity/creeper/creeper_armor").when(POWERED).shine(SWIRL)),
+            "creaking" => grown.push(Layer::over("creaking#eyes", "entity/creaking/creaking_eyes").when(EYES).shine(GLOWS)),
+            "iron_golem" => {
+                let cracks = ["", "low", "medium", "high"].map(|n| if n.is_empty() { String::new() } else { format!("entity/iron_golem/iron_golem_crackiness_{n}") });
+                grown.push(Layer::each(CRACKS, "iron_golem", cracks));
+            }
+            "happy_ghast" => {
+                let list = crate::fixtures::DYES.iter().filter_map(|(d, _)| Some(("happy_ghast_harness#main".to_string(), format!("entity/equipment/happy_ghast_body/{d}_harness"), item(&format!("{d}_harness"))?)));
+                grown.push(Layer { pick: BODY_ITEM, list: list.collect(), ..Layer::one("", "") });
+                grown.push(Layer::over("happy_ghast_ropes#main", "entity/ghast/happy_ghast_ropes").when(ROPES));
+                baby.push(Layer::over("happy_ghast_baby_ropes#main", "entity/ghast/happy_ghast_ropes").when(ROPES));
+            }
+            "sniffer" => baby = vec![Layer::one("sniffer_baby", "entity/sniffer/snifflet")],
+            "warden" => {
+                for (model, texture, tint) in [
+                    ("bioluminescent", "warden_bioluminescent_layer", WHITE), ("pulsating_spots", "warden_pulsating_spots_1", SPOTS),
+                    ("pulsating_spots", "warden_pulsating_spots_2", OTHER_SPOTS), ("tendrils", "warden", TENDRILS), ("heart", "warden_heart", HEART),
+                ] {
+                    grown.push(Layer::over(&format!("warden#{model}"), &format!("entity/warden/{texture}")).tint(tint).shine(FAINT));
+                }
+            }
+            "nautilus" | "zombie_nautilus" => {
+                if short == "zombie_nautilus" {
+                    let list = [("zombie_nautilus#main", "zombie_nautilus"), ("zombie_nautilus_coral#main", "zombie_nautilus_coral")];
+                    grown = vec![Layer { pick: VARIANT, list: list.map(|(m, t)| (m.into(), format!("entity/nautilus/{t}"), 0)).into(), ..Layer::one("", "") }];
+                    slots = vec![(21, 0x26)];
+                }
+                let armour = ["copper", "iron", "golden", "diamond", "netherite"].iter().filter_map(|m| {
+                    let file = if *m == "golden" { "gold" } else { m };
+                    Some(("nautilus_armor#main".to_string(), format!("entity/equipment/nautilus_body/{file}"), item(&format!("{m}_nautilus_armor"))?))
+                });
+                grown.push(Layer { pick: BODY_ITEM, list: armour.collect(), ..Layer::one("", "") });
+                grown.push(Layer::over("nautilus#saddle", "entity/equipment/nautilus_saddle/saddle").when(SADDLED));
+            }
             "drowned" => {
                 grown.push(Layer::over("drowned#outer", "entity/zombie/drowned_outer_layer"));
                 baby.push(Layer::over("drowned_baby#outer", "entity/zombie/drowned_outer_layer_baby"));
@@ -435,32 +538,43 @@ impl Entities {
                 grown.push(Layer::over("bogged#outer", "entity/skeleton/bogged_overlay").when(UNSHEARED));
                 slots = vec![(16, 12)];
             }
-            "strider" => grown.push(Layer::over("strider#saddle", "entity/equipment/strider_saddle/saddle").when(SADDLED)),
-            "player" | "mannequin" => {
-                family = "Humanoid";
-                let list = (0..SKINS).map(|i| skin(i)).map(|(t, slim)| (if slim { "player_slim#main" } else { "player#main" }.to_string(), t, 0));
-                grown = vec![Layer { pick: SKIN, list: list.collect(), ..Layer::one("", "") }];
+            "strider" => {
+                for (list, b) in [(&mut grown, ""), (&mut baby, "_baby")] {
+                    *list = vec![Layer::each(STATE, &format!("strider{b}"), ["", "_cold"].map(|n| format!("entity/strider/strider{n}{b}")))];
+                }
+                grown.push(Layer::over("strider#saddle", "entity/equipment/strider_saddle/saddle").when(SADDLED));
             }
-            "armor_stand" => (family, grown) = ("Stand", vec![Layer::one("armor_stand", "entity/armorstand/armorstand")]),
-            "arrow" | "spectral_arrow" => {
-                stands = ARROW;
-                grown = vec![Layer::one("arrow", if short == "arrow" { "entity/projectiles/arrow" } else { "entity/projectiles/arrow_spectral" })];
+            "player" | "mannequin" => {
+                // The slim model and the wide one; the app moves them to the skin's place.
+                grown = vec![Layer { pick: SKIN, list: vec![("player_slim#main".into(), skin(0), 0), ("player#main".into(), skin(9), 0)], ..Layer::one("", "") }];
+                wears = [self.wearer(&has, "player"), self.wearer(&has, "player_slim")];
+            }
+            "armor_stand" => {
+                grown = vec![Layer::one("armor_stand", "entity/armorstand/armorstand")];
+                baby = vec![Layer::one("armor_stand_small", "entity/armorstand/armorstand")];
+                wears = ["armor_stand", "armor_stand_small"].map(|m| self.wearer(&has, m));
+            }
+            "arrow" => (stands, grown, slots) = (ARROW, vec![Layer::each(VARIANT, "arrow", ["arrow", "arrow_tipped"].map(|n| format!("entity/projectiles/{n}")))], vec![(11, 13)]),
+            "spectral_arrow" => (stands, grown) = (ARROW, vec![Layer::one("arrow", "entity/projectiles/arrow_spectral")]),
+            "cushion" => {
+                (stands, slots) = (CUSHION, vec![(8, 1)]);
+                grown = vec![Layer::each(VARIANT, "cushion", crate::fixtures::DYES.iter().map(|d| format!("entity/cushion/{}_cushion", d.0)))];
             }
             "trident" => (stands, grown) = (ARROW, vec![Layer::one("trident", "entity/trident/trident")]),
-            "end_crystal" => grown = vec![Layer::one("end_crystal", "entity/end_crystal/end_crystal")],
+            "end_crystal" => (stands, grown) = (CRYSTAL, vec![Layer::one("end_crystal", "entity/end_crystal/end_crystal")]),
             "ender_dragon" => (stands, grown) = (DRAGON, vec![Layer::one("ender_dragon", "entity/enderdragon/dragon"), Layer::over("ender_dragon#main", "entity/enderdragon/dragon_eyes").shine(GLOWS)]),
-            "wither_skull" => (stands, grown) = (FLOATS, vec![Layer::one("wither_skull", "entity/wither/wither")]),
-            "shulker_bullet" => (stands, grown) = (FLOATS, vec![Layer::one("shulker_bullet", "entity/shulker/spark")]),
-            "llama_spit" => (stands, grown) = (FLOATS, vec![Layer::one("llama_spit", "entity/llama/llama_spit")]),
-            "evoker_fangs" => grown = vec![Layer::one("evoker_fangs", "entity/illager/evoker_fangs")],
+            "wither_skull" => (stands, grown, slots) = (SKULL, vec![Layer::each(VARIANT, "wither_skull", ["wither", "wither_invulnerable"].map(|n| format!("entity/wither/{n}")))], vec![(8, 1)]),
+            "shulker_bullet" => (stands, grown) = (BULLET, vec![Layer::one("shulker_bullet", "entity/shulker/spark")]),
+            "llama_spit" => (stands, grown) = (SPIT, vec![Layer::one("llama_spit", "entity/llama/llama_spit")]),
+            "wind_charge" | "breeze_wind_charge" => (stands, grown) = (WIND_CHARGE, vec![Layer::over("wind_charge#main", "twice entity/projectiles/wind_charge").shine(WIND)]),
+            "evoker_fangs" => (stands, grown) = (FANGS, vec![Layer::one("evoker_fangs", "entity/illager/evoker_fangs")]),
             "leash_knot" => (stands, grown) = (FLOATS, vec![Layer::one("leash_knot", "entity/lead_knot/lead_knot")]),
             "snowball" | "egg" | "ender_pearl" | "eye_of_ender" | "experience_bottle" | "splash_potion" | "lingering_potion" | "fireball" | "small_fireball" | "firework_rocket" | "ominous_item_spawner"
-            | "dragon_fireball" | "wind_charge" | "breeze_wind_charge" => {
+            | "dragon_fireball" => {
                 stands = THROWN;
                 let held = match short {
                     "eye_of_ender" => "ender_eye",
                     "fireball" | "small_fireball" | "dragon_fireball" => "fire_charge",
-                    "breeze_wind_charge" => "wind_charge",
                     _ => short,
                 };
                 // Its item until it says another, in the variant and the second.
@@ -480,20 +594,34 @@ impl Entities {
             _ if short.ends_with("minecart") => (stands, grown) = (MINECART, vec![Layer::one("minecart", "entity/minecart/minecart")]),
             _ => {}
         }
-        if matches!(short, "horse" | "donkey" | "mule" | "zombie_horse" | "skeleton_horse" | "camel" | "camel_husk") {
-            let model = if short == "camel_husk" { "camel" } else { short };
-            grown.push(Layer::over(&format!("{model}#saddle"), &format!("entity/equipment/{short}_saddle/saddle")).when(SADDLED));
+        let undead = matches!(short, "zombie_horse" | "skeleton_horse");
+        if matches!(short, "horse" | "donkey" | "mule" | "camel" | "camel_husk") || undead {
+            grown.push(Layer::over(&format!("{short}#saddle"), &format!("entity/equipment/{short}_saddle/saddle")).when(SADDLED));
+        }
+        if short == "horse" || undead {
+            let model = if undead { "undead_horse_armor#main" } else { "horse_armor#main" };
+            let (mut plain, mut leather) = (Vec::new(), Vec::new());
+            for m in ["leather", "copper", "iron", "golden", "diamond", "netherite"] {
+                let file = if m == "golden" { "gold" } else { m };
+                let list = if m == "leather" { &mut leather } else { &mut plain };
+                list.extend(item(&format!("{m}_horse_armor")).map(|i| (model.to_string(), format!("entity/equipment/horse_body/{file}"), i)));
+            }
+            let over = leather.iter().map(|l| (l.0.clone(), format!("{}_overlay", l.1), l.2)).collect();
+            for (list, tint) in [(plain, WHITE), (leather, LEATHER), (over, WHITE)] {
+                grown.push(Layer { pick: BODY_ITEM, tint, list, ..Layer::one("", "") });
+            }
         }
         let mut out = vec![stands];
         out.extend_from_slice(&start);
         out.push(slots.len() as u8);
         out.extend(slots.iter().flat_map(|s| [s.0, s.1]));
+        out.extend(wears);
         for list in [grown, baby] {
             out.push(list.len() as u8);
             for l in list {
                 out.extend_from_slice(&[l.pick, l.tint, l.when, l.shine, l.list.len() as u8]);
                 for (model, texture, item) in &l.list {
-                    let m = if texture.is_empty() { None } else { self.model(all, assets, model, texture, family) };
+                    let m = if texture.is_empty() { None } else { self.model(all, assets, model, texture) };
                     out.extend_from_slice(&m.unwrap_or(0xFFFF).to_be_bytes());
                     out.extend_from_slice(&item.to_be_bytes());
                 }
@@ -507,17 +635,78 @@ impl Entities {
         self.texture(assets, name).map_or([0; 4], |p| p.map(|v| v as u16))
     }
 
-    /// Armour on people, by what it is made of and where it is worn (head, chest, legs, feet): model
-    /// numbers, 0xFFFF for none.
-    pub fn armour(&mut self, all: &Value, assets: &Path) -> Vec<u16> {
-        let mut out = Vec::new();
-        for stuff in ARMOUR {
-            for (layer, folder) in [("helmet", "humanoid"), ("chestplate", "humanoid"), ("leggings", "humanoid_leggings"), ("boots", "humanoid")] {
-                let texture = format!("entity/equipment/{folder}/{stuff}");
-                let there = assets.join(format!("textures/{texture}.png")).exists();
-                let m = if there { self.model(all, assets, &format!("player#{layer}"), &texture, "Humanoid") } else { None };
-                out.push(m.unwrap_or(0xFFFF));
+    /// The number of a model's armour, if it has any.
+    fn wearer(&mut self, has: &dyn Fn(&str) -> bool, model: &str) -> u8 {
+        if !has(&format!("{model}#helmet")) {
+            return 255;
+        }
+        let n = self.wearers.iter().position(|w| w == model).unwrap_or_else(|| {
+            self.wearers.push(model.into());
+            self.wearers.len() - 1
+        });
+        n as u8
+    }
+
+    /// What people wear, for the pack: every wearer's four models (made of leather, its first texture), where each
+    /// folder has the textures of every stuff and then leather's overlay, skins' places, the models with a name,
+    /// and the trims.
+    pub fn worn(&mut self, all: &Value, assets: &Path) -> Vec<u8> {
+        const FOLDERS: [&str; 3] = ["humanoid", "humanoid_leggings", "humanoid_baby"];
+        let mut out = vec![self.wearers.len() as u8];
+        for w in self.wearers.clone() {
+            let small = w.ends_with("_baby");
+            for (i, place) in ["helmet", "chestplate", "leggings", "boots"].iter().enumerate() {
+                let folder = FOLDERS[if small { 2 } else { usize::from(i == 2) }];
+                let m = self.model(all, assets, &format!("{w}#{place}"), &format!("entity/equipment/{folder}/leather"));
+                out.extend_from_slice(&m.unwrap_or(0xFFFF).to_be_bytes());
             }
+            out.push(if small { 2 } else { 0 });
+        }
+        for folder in FOLDERS {
+            for stuff in ARMOUR.iter().chain(&["leather_overlay"]) {
+                let at = self.texture(assets, &format!("entity/equipment/{folder}/{stuff}"));
+                at.map_or([0xFFFF; 2], |p| [p[0] as u16, p[1] as u16]).iter().for_each(|v| out.extend_from_slice(&v.to_be_bytes()));
+            }
+        }
+        out.push((18 + FETCHED) as u8);
+        for i in 0..18 + FETCHED {
+            self.picture(assets, &skin(i))[..2].iter().for_each(|v| out.extend_from_slice(&v.to_be_bytes()));
+        }
+        let named = [
+            ("elytra", "elytra#main", "entity/equipment/wings/elytra"), ("elytra_baby", "elytra_baby#main", "entity/equipment/wings/elytra"), ("cape", "player#cape", "room64x32 cape0"),
+            ("ears", "player#ears", "entity/player/wide/alex"), ("stinger", "bee_stinger#main", "entity/bee/bee_stinger"), ("arrow", "arrow#main", "entity/projectiles/arrow"),
+            ("spin_attack", "spin_attack#main", "entity/trident/trident_riptide"),
+        ];
+        out.push(named.len() as u8);
+        for (name, model, texture) in named {
+            crate::put_name(&mut out, name);
+            out.extend_from_slice(&self.model(all, assets, model, texture).unwrap_or(0xFFFF).to_be_bytes());
+        }
+        // Trims: which of the eight shades each texel is, nought for none, on a body and on leggings; then the shades.
+        let files = |folder: &str| {
+            let mut l: Vec<String> = std::fs::read_dir(assets.join(folder)).into_iter().flatten().filter_map(|f| Some(f.ok()?.file_name().to_str()?.strip_suffix(".png")?.to_string())).collect();
+            l.sort();
+            l
+        };
+        let shades = read_rgba(&assets.join("textures/palettes/trim_base.png")).map(|p| p.0).unwrap_or_default();
+        let patterns = files("textures/trims/entity/humanoid");
+        out.push(patterns.len() as u8);
+        for p in &patterns {
+            crate::put_name(&mut out, p);
+            for folder in &FOLDERS[..2] {
+                let px = read_rgba(&assets.join(format!("textures/trims/entity/{folder}/{p}.png"))).map(|p| p.0).unwrap_or_default();
+                let mut at: Vec<u8> = px.chunks_exact(4).map(|t| if t[3] == 0 { 0 } else { shades.chunks_exact(4).position(|s| s[..3] == t[..3]).map_or(0, |i| i as u8 + 1) }).collect();
+                at.resize(64 * 32, 0);
+                out.extend(at);
+            }
+        }
+        let palettes = files("textures/palettes/trim");
+        out.push(palettes.len() as u8);
+        for p in &palettes {
+            crate::put_name(&mut out, p);
+            let mut px = read_rgba(&assets.join(format!("textures/palettes/trim/{p}.png"))).map(|p| p.0).unwrap_or_default();
+            px.resize(8 * 4, 255);
+            out.extend(px.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
         }
         out
     }
@@ -535,32 +724,41 @@ impl Entities {
     }
 }
 
-/// A model's parts, parents first.
-fn flatten<'a>(part: &'a Value, name: &'a str, parent: u8, family: &str, out: &mut Vec<(&'a Value, u8, u8, &'a str)>) {
-    let me = out.len() as u8;
-    // The overlay parts some models hide: not part of the plain mob.
-    let anim = match name {
-        "head" | "head_parts" => HEAD,
-        _ if family == "Stand" && (name == "body" || name.ends_with("_stick")) => BODY,
-        "base_plate" => PLATE,
-        _ if matches!(family, "Still" | "Spider" | "Frog" | "Bee" | "Parrot") => STILL,
-        "right_hind_leg" | "left_front_leg" | "right_leg" => LEG,
-        "left_hind_leg" | "right_front_leg" | "left_leg" => LEG_OPPOSITE,
-        "right_arm" | "left_arm" if matches!(family, "Zombie" | "Drowned" | "ZombieVillager") => ARM_FORWARD,
-        "body" if matches!(family, "Humanoid" | "Zombie" | "Skeleton" | "Drowned") => BODY,
-        "right_arm" => ARM,
-        "left_arm" => ARM_OPPOSITE,
-        _ => STILL,
-    };
-    out.push((part, parent, anim, name));
-    if let Some(children) = part["children"].as_object() {
-        for (name, child) in children {
-            // Chests and saddles hang on animals that carry them.
-            if matches!(name.as_str(), "left_chest" | "right_chest" | "saddle") {
-                continue;
+/// Every keyframe animation, for the pack.
+pub fn animations(data: &Value) -> Vec<u8> {
+    fn three(out: &mut Vec<u8>, v: &Value) {
+        (0..3).for_each(|i| out.extend_from_slice(&(v[i].as_f64().unwrap_or(0.0) as f32).to_be_bytes()));
+    }
+    let mut out = Vec::new();
+    let all = data["animations"].as_object().expect("animations in mob-data.json");
+    out.extend_from_slice(&(all.len() as u16).to_be_bytes());
+    for (name, a) in all {
+        out.extend_from_slice(&Key::from(name.as_str()).0.to_be_bytes());
+        out.extend_from_slice(&(a["length"].as_f64().unwrap_or(0.0) as f32).to_be_bytes());
+        out.push(u8::from(a["looping"] == true));
+        let channels: Vec<(&String, &Value)> = a["bones"].as_object().into_iter().flatten().flat_map(|(b, l)| l.as_array().into_iter().flatten().map(move |c| (b, c))).collect();
+        out.push(channels.len() as u8);
+        for (bone, c) in channels {
+            out.extend_from_slice(&Key::from(bone.as_str()).0.to_be_bytes());
+            let frames = c["keyframes"].as_array().map_or(&[][..], |k| k);
+            out.extend_from_slice(&[["position", "rotation", "scale"].iter().position(|t| c["target"] == *t).expect("a known target") as u8, frames.len() as u8]);
+            for k in frames {
+                out.extend_from_slice(&(k[0].as_f64().unwrap_or(0.0) as f32).to_be_bytes());
+                three(&mut out, &k[1]);
+                three(&mut out, &k[2]);
+                out.push(u8::from(k[3] == "catmullrom"));
             }
-            flatten(child, name, me, family, out);
         }
+    }
+    out
+}
+
+/// A model's parts, parents first.
+fn flatten<'a>(part: &'a Value, name: &'a str, parent: u8, out: &mut Vec<(&'a Value, u8, &'a str)>) {
+    let me = out.len() as u8;
+    out.push((part, parent, name));
+    for (name, child) in part["children"].as_object().into_iter().flatten() {
+        flatten(child, name, me, out);
     }
 }
 

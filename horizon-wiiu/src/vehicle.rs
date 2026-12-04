@@ -26,23 +26,15 @@ pub struct Vehicle {
     pub leaps: Option<f32>,
     /// Its own jump strength.
     pub jump: f64,
-    /// How far above its place the rider's feet are.
-    pub seat: f64,
 }
 
 impl Vehicle {
-    pub fn new(id: i32, kind: Kind, pos: [f64; 3], yaw: f32, width: f32, height: f32, seat: f64) -> Vehicle {
+    pub fn new(id: i32, kind: Kind, pos: [f64; 3], yaw: f32, width: f32, height: f32) -> Vehicle {
         let mut body = Player::new(pos);
         (body.yaw, body.width, body.height) = (yaw, f64::from(width), f64::from(height));
         body.step = if kind == Kind::Boat { 0.0 } else { 1.0 };
         body.walk_speed = 0.225;
-        Vehicle { id, kind, body, spin: 0.0, paddles: [false; 2], charging: 0, charge: 0.0, leaps: None, jump: 0.7, seat }
-    }
-
-    /// Where the rider's feet are.
-    pub fn rider(&self) -> [f64; 3] {
-        let p = self.body.pos;
-        [p[0], p[1] + self.seat, p[2]]
+        Vehicle { id, kind, body, spin: 0.0, paddles: [false; 2], charging: 0, charge: 0.0, leaps: None, jump: 0.7 }
     }
 
     /// One tick. `yaw` and `pitch` are the rider's.

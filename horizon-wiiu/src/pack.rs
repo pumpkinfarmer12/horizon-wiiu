@@ -6,7 +6,7 @@
 //! Layout (big-endian); the builder's `main.rs` writes it in the same order this reads it:
 //!
 //! ```text
-//! "HZWB", version u32 (9), states u32, layers u32, size u32 (16), mips u32
+//! "HZWB", version u32 (11), states u32, layers u32, size u32 (16), mips u32
 //! textures [u16]: water still and flowing, lava still and flowing, the ten cracks
 //! states × 16 bytes: kind, tint, group u16, fluid, parts u8, first part number u32, whether the
 //!   parts are alternatives u8, how it stands off the middle u8, its crumbs' texture u16, its
@@ -14,7 +14,8 @@
 //!   fluid: 0, or 1 water / 2 lava | amount (1..8) << 2 | falling << 6
 //! part numbers; parts (their number of quads); quads × 38 bytes ([`quad`])
 //! biomes; dimension types; what blocks sound like; physics of every state
-//! entity types; entity models; armour, banners' patterns, heads, fixtures, pictures, registries; items; the creative inventory; words; effects; blocks' items; statistics
+//! entity types; entity models; what people wear ([`Wardrobe`]); animations; banners' patterns, the
+//! head, fixtures, pictures, registries; items; the creative inventory; words; effects; blocks' items; statistics
 //! the atlas (sprites and letters), other images, textures that move
 //! textures: for each mip level, for each layer, (size >> level)² RGBA8 pixels
 //! RGBA8 pixels of the atlas, the entities' image and the others
@@ -23,10 +24,14 @@
 
 use std::collections::HashMap;
 
+use horizon_mobs::keyframes::{Channel, Keyframe, Target};
+use horizon_mobs::{Animation, Animations, Key};
+
 use crate::math::Place;
+use crate::pictures::Recipe;
 
 pub const PATH: &str = "/vol/external01/wiiu/horizon/blocks.pack";
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 const STATE_BYTES: usize = 16;
 const QUAD_BYTES: usize = 38;
 
@@ -110,11 +115,12 @@ pub struct Models {
     /// By layer: which of the moving textures it is, 255 for none.
     pub moving: Vec<u8>,
     /// Entity models, for everything that is drawn from them.
-    pub bodies: Vec<Vec<EntityPart>>,
-    /// Banners' patterns by name: the flag of a standing one, and of one on a wall.
-    pub patterns: Names<String, [u16; 2]>,
-    /// Players' heads by skin.
-    pub heads: Vec<u16>,
+    pub bodies: Vec<Body>,
+    /// Banners' patterns by name: the flag of a standing one, and of one on a wall; and a shield.
+    pub patterns: Names<String, [u16; 3]>,
+    /// A player's head, with the first skin on.
+    pub head: u16,
+    pub wardrobe: Wardrobe,
     pub fixtures: Vec<Fixture>,
     /// Pictures in the entities' image: x, y, width, height.
     pub pictures: Names<String, [u16; 4]>,
@@ -242,6 +248,8 @@ pub enum Odd {
     BubblesUp,
     BubblesDown,
     Portal,
+    /// Which way it goes (RailShape).
+    Rail(u8),
 }
 
 /// How a block state behaves: its light, how hard it is to break, how slippery, its shapes.
@@ -369,10 +377,16 @@ pub struct Item {
     /// Its name's colour code, and what its box says it does.
     pub color: char,
     pub says: Vec<String>,
+    /// What its box says right under the name.
+    pub about: Vec<String>,
     /// Which of [`Blocks::sounds`] it is put down with.
     pub sound: u8,
     /// The block it always is when put down; 0 if that depends.
     pub state: u16,
+    /// How its picture is put together, where that depends.
+    pub recipe: Option<Box<Recipe>>,
+    /// It has the enchanted sheen without being so.
+    pub shines: bool,
 }
 
 /// What an item is in the world.
@@ -399,7 +413,24 @@ pub struct Tab {
     pub bottom: bool,
     pub column: u8,
     pub kind: TabKind,
-    pub items: Vec<u16>,
+    pub items: Vec<(u16, Extra)>,
+}
+
+/// What makes a stack of the creative inventory more than its item.
+#[derive(Clone)]
+pub enum Extra {
+    None,
+    Potion(u8),
+    Painting(String),
+    Flight(u8),
+    Horn(String),
+    /// An effect, and for how many ticks.
+    Stew(u8, u16),
+    Omen(u8),
+    /// An enchantment and its level.
+    Book(String, u8),
+    /// The patterns of an ominous banner: a dye and a pattern.
+    Banner(Vec<(String, String)>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -417,22 +448,6 @@ impl Item {
     }
 }
 
-/// How a part of an entity's model moves.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Moves {
-    Still,
-    Head,
-    Leg,
-    LegOpposite,
-    Arm,
-    ArmOpposite,
-    ArmForward,
-    /// A person's middle: it bends when sneaking.
-    Body,
-    /// An armour stand's plate, which never turns.
-    Plate,
-}
-
 pub struct EntityQuad {
     pub normal: [f32; 3],
     /// Place in pixels (sixteenths of a block), and texel × 16 in the entity image.
@@ -442,10 +457,45 @@ pub struct EntityQuad {
 pub struct EntityPart {
     /// The part it hangs on, earlier in the list.
     pub parent: Option<u8>,
-    pub moves: Moves,
+    pub key: Key,
     /// Place in pixels, turn in radians (z, then y, then x), scale.
     pub pose: [f32; 9],
+    /// Some sides can be seen through: the far ones' insides show.
+    pub open: bool,
     pub quads: Vec<EntityQuad>,
+}
+
+/// An entity's model: its parts, parents first.
+#[derive(Default)]
+pub struct Body {
+    pub parts: Vec<EntityPart>,
+    /// The same for models with the same parts at the same places: what poses one poses the other.
+    pub frame: u32,
+}
+
+impl Body {
+    pub fn find(&self, name: &str) -> Option<usize> {
+        let key = Key::from(name);
+        self.parts.iter().position(|p| p.key == key)
+    }
+}
+
+/// What people wear.
+#[derive(Default)]
+pub struct Wardrobe {
+    /// By who wears it: a helmet, a chestplate, leggings and boots (made of leather), and which of the
+    /// folders of textures they are from.
+    pub wearers: Vec<([u16; 4], u8)>,
+    /// Where each stuff's texture is (0xFFFF for none), and leather's overlay last: on bodies, on legs and
+    /// on babies.
+    pub stuffs: [[[u16; 2]; 9]; 3],
+    /// Where the skins are: the game's own nine slim and nine wide, then those fetched.
+    pub skins: Vec<[u16; 2]>,
+    /// Models with a name: wings, a cape.
+    pub named: Names<String, u16>,
+    /// Trims: which of eight shades each texel is, 0 for none, on a body and on legs (64 × 32).
+    pub patterns: Vec<(String, [Vec<u8>; 2])>,
+    pub shades: Vec<(String, [[u8; 3]; 8])>,
 }
 
 /// How an entity type stands.
@@ -458,8 +508,15 @@ pub enum Stands {
     Dragon,
     /// An item's picture, always towards the eye.
     Thrown,
-    /// Turned by its yaw and pitch.
-    Floats,
+    /// As it is made.
+    Still,
+    WindCharge,
+    Bullet,
+    Skull,
+    Crystal,
+    Fangs,
+    Cushion,
+    Spit,
 }
 
 /// What a layer's model is chosen by.
@@ -469,22 +526,70 @@ pub enum Pick {
     Variant,
     Second,
     Third,
+    /// Slim or wide.
     Skin,
     BodyItem,
-    Wolf,
-    Gene,
+    /// What it is up to (see `mobs::state`).
+    State,
+    Cracks,
+}
+
+/// What colours a layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tint {
+    None,
+    Color,
+    Wool,
+    SecondDye,
+    ThirdDye,
+    /// What is on its body.
+    Leather,
+    /// A warden's, which come and go.
+    Spots,
+    OtherSpots,
+    Tendrils,
+    Heart,
+}
+
+/// When a layer shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum When {
+    Always,
+    Tame,
+    Unsheared,
+    Saddled,
+    HasJob,
+    Dyed,
+    Powered,
+    Ropes,
+    Eyes,
+    Empty,
+    /// Always, but without the hat under another.
+    Hatted,
+    /// With nothing on its body.
+    Bare,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shine {
+    Lit,
+    Glows,
+    SeeThrough,
+    /// Light that runs over it.
+    Swirl,
+    WitherSwirl,
+    Wind,
+    /// Light as strong as its tint says.
+    Faint,
 }
 
 /// One of the models an entity is drawn with.
 #[derive(Clone, Debug)]
 pub struct Layer {
     pub pick: Pick,
-    /// Dyed like: 1 its colour, 2 its wool, 3 its second number, 4 its third.
-    pub tint: u8,
-    /// Shown when: 0 always, 1 tame, 2 not sheared, 3 saddled, 4 it has a job, 5 dyed.
-    pub when: u8,
-    /// 1 glows, 2 is seen through.
-    pub shine: u8,
+    pub tint: Tint,
+    pub when: When,
+    pub shine: Shine,
     /// Model numbers (0xFFFF for none), with the item they go with.
     pub models: Vec<(u16, u16)>,
 }
@@ -502,6 +607,8 @@ pub struct EntityType {
     pub start: [u8; 4],
     /// Which data say how it looks: the slot, and what it is (see `Entity::say`).
     pub slots: Vec<(u8, u8)>,
+    /// Who it is among the wardrobe's wearers, 255 for nobody: grown and as a baby, or wide and slim.
+    pub wears: [u8; 2],
     pub grown: Vec<Layer>,
     pub baby: Vec<Layer>,
 }
@@ -628,11 +735,10 @@ pub struct Pack {
     pub items: Vec<String>,
     pub uses: Vec<Item>,
     pub tabs: Vec<Tab>,
-    /// Armour by what it is made of and where it is worn (head, chest, legs, feet): model numbers,
-    /// 0xFFFF for none.
-    pub armour: Vec<u16>,
+    pub animations: Animations,
     /// Effects' names by protocol id.
     pub effects: Vec<String>,
+    pub attributes: Vec<String>,
     /// Which item each block is, by protocol ids (0 for none), and the statistics' names.
     pub block_items: Vec<u16>,
     pub stats: Vec<String>,
@@ -696,6 +802,83 @@ fn quad(q: &[u8]) -> Quad {
         dir: q[35],
         cull: q[36],
     }
+}
+
+fn recipe(r: &mut Cursor) -> Result<Option<Box<Recipe>>, String> {
+    let mut out = Recipe::default();
+    for _ in 0..r.take(1)?[0] {
+        let picture = r.name()?;
+        let b = r.take(4)?;
+        out.layers.push(crate::pictures::Layer { picture, by: b[0] & 127, optional: b[0] & 128 != 0, color: [b[1], b[2], b[3]] });
+    }
+    for _ in 0..r.take(1)?[0] {
+        out.trims.push((r.name()?, r.name()?));
+    }
+    out.dial = r.take(1)?[0];
+    if out.dial != 0 {
+        out.dials = (0..r.take(1)?[0]).map(|_| r.name()).collect::<Result<_, _>>()?;
+    }
+    if r.take(1)?[0] != 0 {
+        out.broken = Some(r.name()?);
+    }
+    for _ in 0..r.take(1)?[0] {
+        let b = r.take(17 * 4)?;
+        let f = |i: usize| f32::from_bits(be32(b, i * 4));
+        let two = |at: usize| std::array::from_fn(|i| std::array::from_fn(|k| f(at + i * 2 + k)));
+        out.sides.push(crate::pictures::Side { pos: two(0), uv: two(8), shade: f(16) });
+    }
+    let empty = out.layers.is_empty() && out.trims.is_empty() && out.dial == 0 && out.broken.is_none() && out.sides.is_empty();
+    Ok((!empty).then(|| Box::new(out)))
+}
+
+fn wardrobe(r: &mut Cursor) -> Result<Wardrobe, String> {
+    let two = |b: &[u8]| [be16(b, 0), be16(b, 2)];
+    let mut w = Wardrobe::default();
+    for _ in 0..r.take(1)?[0] {
+        let b = r.take(9)?;
+        w.wearers.push((std::array::from_fn(|i| be16(b, i * 2)), b[8].min(2)));
+    }
+    for folder in &mut w.stuffs {
+        for at in folder {
+            *at = two(r.take(4)?);
+        }
+    }
+    let n = r.take(1)?[0] as usize;
+    w.skins = r.take(n * 4)?.chunks_exact(4).map(two).collect();
+    for _ in 0..r.take(1)?[0] {
+        let name = r.name()?;
+        w.named.insert(name, be16(r.take(2)?, 0));
+    }
+    for _ in 0..r.take(1)?[0] {
+        w.patterns.push((r.name()?, [r.take(64 * 32)?.to_vec(), r.take(64 * 32)?.to_vec()]));
+    }
+    for _ in 0..r.take(1)?[0] {
+        let name = r.name()?;
+        let b = r.take(24)?;
+        w.shades.push((name, std::array::from_fn(|i| [b[i * 3], b[i * 3 + 1], b[i * 3 + 2]])));
+    }
+    Ok(w)
+}
+
+/// The mobs' keyframe animations.
+fn animations(r: &mut Cursor) -> Result<Animations, String> {
+    let f = |b: &[u8], i: usize| f32::from_bits(be32(b, i * 4));
+    let mut all = Vec::new();
+    for _ in 0..be16(r.take(2)?, 0) {
+        let h = r.take(10)?;
+        let mut channels = Vec::with_capacity(h[9] as usize);
+        for _ in 0..h[9] {
+            let c = r.take(6)?;
+            let keyframes = r
+                .take(c[5] as usize * 29)?
+                .chunks_exact(29)
+                .map(|k| Keyframe { time: f(k, 0), pre: std::array::from_fn(|i| f(k, 1 + i)), post: std::array::from_fn(|i| f(k, 4 + i)), smooth: k[28] != 0 })
+                .collect();
+            channels.push(Channel { bone: Key(be32(c, 0)), target: [Target::Position, Target::Rotation, Target::Scale][c[4].min(2) as usize], keyframes });
+        }
+        all.push(Animation { name: Key(be32(h, 0)), length: f(h, 1), looping: h[8] != 0, channels });
+    }
+    Ok(Animations::new(all))
 }
 
 impl Pack {
@@ -818,6 +1001,7 @@ impl Pack {
                     n @ 12..16 => Odd::Bed(n - 12),
                     n @ 16..20 => Odd::Straw(n - 16),
                     20 => Odd::Portal,
+                    n @ 24..34 => Odd::Rail(n - 24),
                     n => [Odd::No, Odd::Slime, Odd::Springy, Odd::No, Odd::Honey, Odd::Web, Odd::Berries, Odd::Snow, Odd::Scaffold, Odd::ScaffoldFloor, Odd::BubblesUp, Odd::BubblesDown][n as usize % 12],
                 },
                 strays: head[19],
@@ -839,14 +1023,20 @@ impl Pack {
             let start = r.take(4)?.try_into().unwrap();
             let n = r.take(1)?[0] as usize;
             let slots = r.take(n * 2)?.chunks_exact(2).map(|b| (b[0], b[1])).collect();
+            let wears = r.take(2)?.try_into().unwrap();
             let layers = |r: &mut Cursor| -> Result<Vec<Layer>, String> {
                 let n = r.take(1)?[0];
                 (0..n)
                     .map(|_| {
                         let h = r.take(5)?;
-                        let pick = [Pick::First, Pick::Variant, Pick::Second, Pick::Third, Pick::Skin, Pick::BodyItem, Pick::Wolf, Pick::Gene][h[0] as usize & 7];
                         let models = r.take(h[4] as usize * 4)?.chunks_exact(4).map(|b| (be16(b, 0), be16(b, 2))).collect();
-                        Ok(Layer { pick, tint: h[1], when: h[2], shine: h[3], models })
+                        Ok(Layer {
+                            pick: [Pick::First, Pick::Variant, Pick::Second, Pick::Third, Pick::Skin, Pick::BodyItem, Pick::State, Pick::Cracks][h[0] as usize & 7],
+                            tint: [Tint::None, Tint::Color, Tint::Wool, Tint::SecondDye, Tint::ThirdDye, Tint::Leather, Tint::Spots, Tint::OtherSpots, Tint::Tendrils, Tint::Heart][h[1].min(9) as usize],
+                            when: [When::Always, When::Tame, When::Unsheared, When::Saddled, When::HasJob, When::Dyed, When::Powered, When::Ropes, When::Eyes, When::Empty, When::Hatted, When::Bare][h[2].min(11) as usize],
+                            shine: [Shine::Lit, Shine::Glows, Shine::SeeThrough, Shine::Swirl, Shine::WitherSwirl, Shine::Wind, Shine::Faint][h[3].min(6) as usize],
+                            models,
+                        })
                     })
                     .collect()
             };
@@ -861,11 +1051,19 @@ impl Pack {
                     3 => Stands::Arrow,
                     4 => Stands::Dragon,
                     5 => Stands::Thrown,
-                    6 => Stands::Floats,
+                    6 => Stands::Still,
+                    7 => Stands::WindCharge,
+                    8 => Stands::Bullet,
+                    9 => Stands::Skull,
+                    10 => Stands::Crystal,
+                    11 => Stands::Fangs,
+                    12 => Stands::Cushion,
+                    13 => Stands::Spit,
                     _ => Stands::Living,
                 },
                 start,
                 slots,
+                wears,
                 grown: layers(&mut r)?,
                 baby: layers(&mut r)?,
             });
@@ -874,9 +1072,9 @@ impl Pack {
         for _ in 0..r.u32()? {
             let mut parts = Vec::new();
             for _ in 0..be16(r.take(2)?, 0) {
-                let h = r.take(2 + 36 + 2)?;
+                let h = r.take(4 + 1 + 36 + 2)?;
                 let quads = r
-                    .take(be16(h, 38) as usize * (12 + 4 * 16))?
+                    .take((be16(h, 41) & 0x7FFF) as usize * (12 + 4 * 16))?
                     .chunks_exact(12 + 4 * 16)
                     .map(|q| EntityQuad {
                         normal: std::array::from_fn(|i| f(q, i)),
@@ -887,33 +1085,28 @@ impl Pack {
                     })
                     .collect();
                 parts.push(EntityPart {
-                    parent: (h[0] != 255).then_some(h[0]),
-                    moves: match h[1] {
-                        1 => Moves::Head,
-                        2 => Moves::Leg,
-                        3 => Moves::LegOpposite,
-                        4 => Moves::Arm,
-                        5 => Moves::ArmOpposite,
-                        6 => Moves::ArmForward,
-                        7 => Moves::Body,
-                        8 => Moves::Plate,
-                        _ => Moves::Still,
-                    },
-                    pose: std::array::from_fn(|i| f(&h[2..], i)),
+                    key: Key(be32(h, 0)),
+                    parent: (h[4] != 255).then_some(h[4]),
+                    open: h[41] & 0x80 != 0,
+                    pose: std::array::from_fn(|i| f(&h[5..], i)),
                     quads,
                 });
             }
-            models.bodies.push(parts);
+            let frame = parts.iter().fold(0x811C_9DC5u32, |h, p: &EntityPart| {
+                let h = (h ^ p.key.0 ^ u32::from(p.parent.unwrap_or(255))).wrapping_mul(0x0100_0193);
+                p.pose.iter().fold(h, |h, v| (h ^ v.to_bits()).wrapping_mul(0x0100_0193).rotate_left(5))
+            });
+            models.bodies.push(Body { parts, frame });
         }
         let (entity_width, entity_height) = (r.u32()?, r.u32()?);
-        let armour = r.take(64)?.chunks_exact(2).map(|b| be16(b, 0)).collect();
+        models.wardrobe = wardrobe(&mut r)?;
+        let animations = animations(&mut r)?;
         for _ in 0..be16(r.take(2)?, 0) {
             let name = r.name()?;
-            let b = r.take(4)?;
-            models.patterns.insert(name, [be16(b, 0), be16(b, 2)]);
+            let b = r.take(6)?;
+            models.patterns.insert(name, std::array::from_fn(|i| be16(b, i * 2)));
         }
-        let n = be16(r.take(2)?, 0) as usize;
-        models.heads = r.take(n * 2)?.chunks_exact(2).map(|b| be16(b, 0)).collect();
+        models.head = be16(r.take(2)?, 0);
         let place = |b: &[u8]| Place(std::array::from_fn(|row| std::array::from_fn(|c| f(b, row * 4 + c))));
         for _ in 0..be16(r.take(2)?, 0) {
             let h = r.take(5)?;
@@ -973,11 +1166,18 @@ impl Pack {
             let t = r.take(12)?;
             let color = char::from(r.take(1)?[0]);
             let n = r.take(1)?[0];
+            let about = (0..n).map(|_| r.name()).collect::<Result<_, _>>()?;
+            let n = r.take(1)?[0];
             let says = (0..n).map(|_| r.name()).collect::<Result<_, _>>()?;
+            let recipe = recipe(&mut r)?;
+            let shines = r.take(1)?[0] != 0;
             uses.push(Item {
+                recipe,
+                shines,
                 key,
                 color,
                 says,
+                about,
                 places: h[0] & 1 != 0,
                 held: h[0] & 2 != 0,
                 food: h[0] & 4 != 0,
@@ -1002,7 +1202,25 @@ impl Pack {
                 2 => TabKind::Inventory,
                 _ => TabKind::Items,
             };
-            let list = r.take(be16(h, 5) as usize * 2)?.chunks_exact(2).map(|b| be16(b, 0)).collect();
+            let mut list = Vec::new();
+            for _ in 0..be16(h, 5) {
+                let b = r.take(3)?;
+                let more = match b[2] {
+                    1 => Extra::Potion(r.take(1)?[0]),
+                    2 => Extra::Painting(r.name()?),
+                    3 => Extra::Flight(r.take(1)?[0]),
+                    4 => Extra::Horn(r.name()?),
+                    5 => {
+                        let b = r.take(3)?;
+                        Extra::Stew(b[0], be16(b, 1))
+                    }
+                    6 => Extra::Omen(r.take(1)?[0]),
+                    7 => Extra::Book(r.name()?, r.take(1)?[0]),
+                    8 => Extra::Banner((0..r.take(1)?[0]).map(|_| Ok::<_, String>((r.name()?, r.name()?))).collect::<Result<_, _>>()?),
+                    _ => Extra::None,
+                };
+                list.push((be16(b, 0), more));
+            }
             tabs.push(Tab { title, icon: be16(h, 0), bottom: h[2] != 0, column: h[3], kind, items: list });
         }
         let mut words = HashMap::new();
@@ -1014,6 +1232,10 @@ impl Pack {
         let mut effects = Vec::new();
         for _ in 0..r.u32()? {
             effects.push(r.name()?);
+        }
+        let mut attributes = Vec::new();
+        for _ in 0..r.u32()? {
+            attributes.push(r.name()?);
         }
         let mut block_items = Vec::new();
         for _ in 0..r.u32()? {
@@ -1122,8 +1344,9 @@ impl Pack {
             items,
             uses,
             tabs,
-            armour,
+            animations,
             effects,
+            attributes,
             block_items,
             stats,
             particles,

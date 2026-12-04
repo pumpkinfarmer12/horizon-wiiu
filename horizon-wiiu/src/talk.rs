@@ -3,7 +3,6 @@
 //! signing takes this processor a good part of a second.
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Sender};
 
 use horizon_protocol::crypto::random_bytes;
 use horizon_protocol::packets::play::{self, ARGUMENT_TYPES, Serverbound};
@@ -11,6 +10,7 @@ use horizon_protocol::secure_chat::{Body, Encoder, LastSeenTracker, Signature, S
 
 use crate::account::{self, Keys};
 use crate::net::{self, Outbox};
+use crate::queue::{self, Sender};
 use crate::{secure, sys};
 
 pub enum Word {
@@ -37,7 +37,7 @@ struct Talk {
 
 /// Starts talking on a connection; it ends when nobody has anything to say any more.
 pub fn start(outbox: Outbox, checks: bool) -> Sender<Word> {
-    let (tx, words) = mpsc::channel();
+    let (tx, words) = queue::channel();
     let _ = crate::sys::thread("talk").spawn(move || {
         sys::place(sys::Core::Workers, 17);
         let mut t = Talk { outbox, checks, signer: None, seen: LastSeenTracker::default(), cache: SignatureCache::default(), commands: None, last: 0 };

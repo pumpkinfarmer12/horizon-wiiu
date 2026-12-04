@@ -510,7 +510,7 @@ fn place(n: usize) -> [f32; 2] {
 /// The recipes the server wants shown (a toast each): where each is made, and what it makes.
 pub fn recipes(p: &RecipeBookAdd) -> Vec<(Option<Stack>, Stack)> {
     fn one(d: &SlotDisplay) -> Option<Stack> {
-        let plain = |item| Stack { item, count: 1, worn: 0, glint: false };
+        let plain = |item| Stack::plain(item, 1);
         match d {
             SlotDisplay::Item(i) => Some(plain(*i)),
             SlotDisplay::ItemStack(s) => Some(crate::screen::seen(s)),

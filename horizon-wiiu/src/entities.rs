@@ -1,23 +1,36 @@
-//! The entities around the player: where the server says they are, how they walk, and drawing them
-//! with their models. The vertices are worked out here every frame, in world space with the light
+//! The entities around the player: where the server says they are, what it says about them, their ticks,
+//! and drawing them. The vertices are worked out here every frame, in world space with the light
 //! where the entity is, so each kind of image is one draw.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use horizon_protocol::item::{Component, component};
+use glam::DVec3;
+use horizon_mobs::{Mob, MobEvent, Species, mob, sync};
 use horizon_protocol::entity_data::Value;
+use horizon_protocol::item::{Component, Stack, component};
 use horizon_protocol::packets::play;
 
+use crate::beasts::{self, Dragon, Ride};
 use crate::draw::{Draw, Img, Mode, Phase, Vertex};
+use crate::look;
 use crate::math::{Frustum, Mat4, Place};
-use crate::pack::{EntityPart, EntityType, Interface, Item, Kind, Layer, Models, Moves, Odd, Pick, Stands};
+use crate::mobs::{Mobs, Subject, Things, block};
+use crate::pack::{EntityType, Interface, Item, Kind, Models, Odd, Stands};
 use crate::skins::Skin;
-use crate::text::{Words, rich};
 use crate::sky::Air;
+use crate::text::{Words, rich};
 use crate::things::{self, Moving, Where};
 use crate::world::{Grid, World};
+
+/// What somebody sits on, and which of how many that do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seat {
+    pub on: i32,
+    n: usize,
+    of: usize,
+}
 
 /// An entity the server told us about. It moves from where it was drawn to where the server says
 /// over three ticks, as in Minecraft.
@@ -28,57 +41,65 @@ pub struct Entity {
     from: [f64; 3],
     to: [f64; 3],
     moved: Instant,
-    /// Degrees: the way it faces, its head's way, and up or down.
+    /// Where it was last tick.
+    last: [f64; 3],
+    /// Degrees: the way the server has it face, and up or down.
     yaw: f32,
-    head_yaw: f32,
     pitch: f32,
+    /// Those as they are drawn, last tick and now, and in how many ticks they get there.
+    ways: [[f32; 2]; 2],
+    steps: i32,
     invisible: bool,
     sneaking: bool,
-    baby: bool,
     /// A size, a worth, a block: the one number some things are about.
     number: i32,
     /// Its variant, second and third numbers and colour (see [`EntityType::slots`]).
-    look: [i32; 4],
-    tame: bool,
-    sheared: bool,
+    pub look: [i32; 4],
     skin: Option<Skin>,
     /// A name of its own, and whether it always shows.
     name: Option<String>,
     name_shows: bool,
-    /// What it rides.
-    rides: Option<i32>,
+    rides: Option<Seat>,
     /// The player steers it: it is where the player says.
     steered: bool,
     /// What only some kinds have.
     more: Option<Box<More>>,
+    pub mob: Option<Box<Mob>>,
+    pub dragon: Option<Box<Dragon>>,
+    pub ride: Option<Ride>,
+    /// Ticks an evoker's fangs have left, once they bite.
+    pub fangs: Option<i32>,
     /// What AddEntity said about it: a falling block's state, for one.
     data: i32,
-    /// Held right and left, then worn on the feet, legs, chest, head and body, and a saddle.
+    /// Held right and left, then worn on the feet, legs, chest, head and body, and a saddle
+    /// (see [`look::of`]).
     worn: [Option<i32>; 8],
     burning: bool,
     /// Ticks in powder snow; 140 is frozen through.
     frozen: i32,
-    /// Pose: 0 standing, 1 gliding, 2 sleeping, 3 swimming, 4 spinning, 5 crouching; and the bed.
+    /// Pose: 0 standing, 1 gliding, 2 sleeping, 3 swimming, 4 spinning, 5 crouching; and the bed, or where a
+    /// crystal's beam goes.
     pose: i32,
-    bed: Option<[i32; 3]>,
-    /// Ticks since it died.
-    dead: Option<f32>,
-    /// Ticks into a blow, and how long it is.
-    blow: Option<f32>,
-    on_ground: bool,
+    pub bed: Option<[i32; 3]>,
+    /// The arrows and stingers in it, and the parrots on its shoulders.
+    stuck: [i32; 2],
+    parrots: [i32; 2],
+    /// Who holds it on a lead.
+    leash: Option<i32>,
+    /// The crystal that heals it.
+    pub crystal: Option<[f32; 3]>,
+    /// An arrow shivers where it hit, and a trident shines.
+    pub shakes: i32,
+    pub glints: bool,
     /// The item it is, if it lies on the ground.
     item: Option<i32>,
-    /// A rocket's bursts.
     /// The map it shows.
     map: Option<i32>,
+    /// A rocket's bursts.
     bangs: Vec<horizon_protocol::item::FireworkExplosion>,
     hurt: Option<Instant>,
     born: Instant,
-    /// The body's way follows the walk and the head; how far the legs are and how much they swing.
-    body: f32,
-    walk: f32,
-    swing: f32,
-    last: [f64; 3],
+    pub ticks: i32,
 }
 
 /// Displays, armour stands, frames and paintings.
@@ -165,53 +186,70 @@ impl Default for More {
 /// How long a move takes: three ticks.
 const MOVE_TIME: f64 = 0.15;
 
+/// A value, as far as the mobs' own code has it.
+fn plain(v: &Value) -> Option<horizon_mobs::data::Value> {
+    use horizon_mobs::data::Value as V;
+    Some(match v {
+        Value::Byte(v) => V::Byte(*v),
+        Value::Int(v) | Value::Id(v) => V::Int(*v),
+        Value::Long(v) => V::Long(*v),
+        Value::Float(v) => V::Float(*v),
+        Value::Bool(v) => V::Bool(*v),
+        _ => return None,
+    })
+}
+
 impl Entity {
     fn new(p: &play::AddEntity, ty: Option<&EntityType>) -> Entity {
         let (now, turn) = (Instant::now(), |v: i8| f32::from(v) * 360.0 / 256.0);
         let name = ty.map_or("", |t| t.name.as_str());
         let has_more = name.ends_with("_display") || matches!(name, "armor_stand" | "painting" | "item_frame" | "glow_item_frame");
         let start = ty.map_or([0; 4], |t| t.start);
-        let thrown = ty.is_some_and(|t| t.stands == Stands::Thrown);
+        let stands = ty.map_or(Stands::Still, |t| t.stands);
+        let (yaw, pitch) = (turn(p.yaw), turn(p.pitch));
         Entity {
-            map: None,
-            bangs: Vec::new(),
             kind: p.kind,
             uuid: p.uuid,
             from: p.position,
             to: p.position,
             moved: now,
-            yaw: turn(p.yaw),
-            head_yaw: turn(p.head_yaw),
-            pitch: turn(p.pitch),
+            last: p.position,
+            yaw,
+            pitch,
+            ways: [[yaw, pitch]; 2],
+            steps: 0,
             invisible: false,
             sneaking: false,
-            baby: false,
             number: 0,
-            look: start.map(i32::from),
-            tame: false,
-            sheared: false,
+            look: if stands == Stands::Thrown { [0; 4] } else { start.map(i32::from) },
             skin: None,
             name: None,
             name_shows: false,
             rides: None,
             steered: false,
             more: has_more.then(|| Box::new(More { side: p.data, ..More::default() })),
+            mob: ty.and_then(|t| Mob::new(p.id, &t.name, [t.width, t.height], p.position, yaw, turn(p.head_yaw), pitch)).map(Box::new),
+            dragon: (stands == Stands::Dragon).then(|| Box::new(Dragon::new(p.position[1], yaw))),
+            ride: matches!(stands, Stands::Boat | Stands::Minecart).then(Ride::default),
+            fangs: None,
             data: p.data,
             worn: [None; 8],
             burning: false,
             frozen: 0,
             pose: 0,
             bed: None,
-            dead: None,
-            blow: None,
-            on_ground: false,
-            item: thrown.then(|| i32::from(u16::from_be_bytes([start[0], start[1]]))),
+            stuck: [0; 2],
+            parrots: [0; 2],
+            leash: None,
+            crystal: None,
+            shakes: 0,
+            glints: false,
+            item: (stands == Stands::Thrown).then(|| i32::from(u16::from_be_bytes([start[0], start[1]]))),
+            map: None,
+            bangs: Vec::new(),
             hurt: None,
             born: now,
-            body: turn(p.yaw),
-            walk: 0.0,
-            swing: 0.0,
-            last: p.position,
+            ticks: 0,
         }
     }
 
@@ -220,9 +258,9 @@ impl Entity {
         match (what, value) {
             (1, Value::Byte(v)) => self.look[0] = i32::from(*v as u8),
             (1, Value::Int(v) | Value::Id(v)) => self.look[0] = *v,
+            (1, Value::Bool(v)) => self.look[0] = i32::from(*v),
             (3, Value::Int(v) | Value::Id(v)) => self.look[3] = *v & 15,
-            (4, Value::Byte(flags)) => self.tame = flags & 4 != 0,
-            (5, Value::Byte(v)) => (self.look[3], self.sheared) = (i32::from(v & 15), v & 16 != 0),
+            (5, Value::Byte(v)) => self.look[3] = i32::from(v & 15),
             (6, Value::Int(v)) => (self.look[0], self.look[1]) = (v & 255, v >> 8 & 255),
             // Type, job and level.
             (7, Value::Ids(v)) if v.len() == 3 => (self.look[0], self.look[1], self.look[2]) = (v[0], v[1], v[2].clamp(1, 5) - 1),
@@ -230,12 +268,49 @@ impl Entity {
             (8, Value::Int(v)) => self.look = [(v & 1) * 6 + (v >> 8 & 255).min(5), v >> 16 & 15, v >> 24 & 15, 0],
             (9, Value::Int(v)) => self.number = *v,
             (11, Value::Byte(v)) => self.look[1] = i32::from(*v),
-            (12, Value::Bool(v)) => self.sheared = *v,
+            // An arrow's potion.
+            (13, Value::Int(v)) => self.look[0] = i32::from(*v > 0),
             (0x20.., Value::Id(v)) => {
                 // Numbers in the server's order; a holder's are one more.
                 let order = registries.get(usize::from(what - 0x20)).and_then(|r| orders.get(&r.name));
                 self.look[0] = order.and_then(|o| o.get(*v as usize)).map_or(0, |v| i32::from(*v));
             }
+            _ => {}
+        }
+    }
+
+    /// What boats and minecarts, crystals and the like have.
+    fn say_thing(&mut self, ty: &EntityType, slot: u8, value: &Value) {
+        if let Some(r) = &mut self.ride {
+            let cart = ty.stands == Stands::Minecart;
+            match (slot, value) {
+                (8, Value::Int(v)) => r.hurt = *v,
+                (9, Value::Int(v)) => r.way = *v,
+                (10, Value::Float(v)) => r.damage = *v,
+                (11, Value::Bool(v)) if !cart => r.rows[0] = *v,
+                (12, Value::Bool(v)) if !cart => r.rows[1] = *v,
+                (13, Value::Int(v)) if !cart => r.bubbles = *v,
+                (11, Value::Id(v) | Value::Int(v)) if cart => r.block = *v,
+                (12, Value::Int(v)) if cart => r.lift = (*v != 6 || r.block > 0).then_some(*v),
+                _ => {}
+            }
+            return;
+        }
+        match (ty.stands, slot, value) {
+            (Stands::Crystal, 8, Value::OptPos(to)) => self.bed = *to,
+            (Stands::Crystal, 9, Value::Bool(base)) => self.look[1] = i32::from(!base),
+            (Stands::Dragon, 9, Value::Float(health)) => {
+                if let Some(d) = &mut self.dragon {
+                    d.health = *health;
+                }
+            }
+            (Stands::Dragon, 16, Value::Int(phase)) => {
+                if let Some(d) = &mut self.dragon {
+                    d.say(*phase);
+                }
+            }
+            (Stands::Arrow, 10, Value::Bool(true)) => self.shakes = 7,
+            (Stands::Arrow, 12, Value::Bool(v)) if ty.name == "trident" => self.glints = *v,
             _ => {}
         }
     }
@@ -300,10 +375,27 @@ impl Entity {
         self.moved = Instant::now();
     }
 
-    /// The player steers it here.
-    pub fn steer(&mut self, from: [f64; 3], to: [f64; 3], yaw: f32) {
+    fn turn(&mut self, yaw: f32, pitch: f32) {
+        (self.yaw, self.pitch, self.steps) = (yaw, pitch, 3);
+        if let Some(m) = &mut self.mob {
+            m.look(yaw, pitch);
+        }
+    }
+
+    /// Its yaw and pitch as they are drawn, if it isn't a mob.
+    pub fn way(&self, partial: f32) -> [f32; 2] {
+        let [a, b] = self.ways;
+        [a[0] + horizon_mobs::wrap(b[0] - a[0]) * partial, a[1] + (b[1] - a[1]) * partial]
+    }
+
+    /// The player steers it here, with these oars.
+    pub fn steer(&mut self, from: [f64; 3], to: [f64; 3], yaw: f32, rows: [bool; 2]) {
         (self.steered, self.from, self.to, self.moved) = (true, from, to, Instant::now());
-        (self.yaw, self.head_yaw) = (yaw, yaw);
+        self.turn(yaw, self.pitch);
+        self.steps = 1;
+        if let Some(r) = &mut self.ride {
+            r.rows = rows;
+        }
     }
 
     pub fn saddled(&self) -> bool {
@@ -319,23 +411,115 @@ impl Entity {
         self.steered = false;
     }
 
-    /// A game tick: WalkAnimationState, and LivingEntity.tickHeadTurn for the body.
-    fn tick(&mut self) {
-        let at = self.at();
-        let (dx, dz) = ((at[0] - self.last[0]) as f32, (at[2] - self.last[2]) as f32);
-        self.last = at;
-        let far = (dx * dx + dz * dz).sqrt();
-        self.swing += ((far * 4.0).min(1.0) - self.swing) * 0.4;
-        self.walk += self.swing;
-        let wrap = |d: f32| (d + 180.0).rem_euclid(360.0) - 180.0;
-        let goal = if far > 0.05 { dz.atan2(dx).to_degrees() - 90.0 } else { self.body };
-        self.body += wrap(goal - self.body) * 0.3;
-        // The head turns the body along once it is far round.
-        self.dead = self.dead.map(|t| (t + 1.0).min(20.0));
-        self.blow = self.blow.map(|t| t + 1.0).filter(|t| *t <= 6.0);
-        let off = wrap(self.head_yaw - self.body);
-        self.body = self.head_yaw - off.clamp(-50.0, 50.0);
+    pub fn hurting(&self) -> bool {
+        self.hurt.is_some_and(|t| t.elapsed().as_millis() < 500)
     }
+
+    /// How wide and tall it is.
+    pub fn size(&self, ty: &EntityType) -> [f32; 2] {
+        match &self.mob {
+            Some(m) => [m.width * m.model_scale() * if m.is_baby() { 0.5 } else { 1.0 } * self.swelling(), m.height() * self.swelling()],
+            None => {
+                let k = match &self.more {
+                    Some(m) if ty.name == "armor_stand" && m.flags & 16 != 0 => 0.0,
+                    Some(m) if ty.name == "armor_stand" && m.flags & 1 != 0 => 0.5,
+                    _ => 1.0,
+                };
+                [ty.width * k, ty.height * k]
+            }
+        }
+    }
+
+    /// Slimes are as big as they say.
+    fn swelling(&self) -> f32 {
+        match &self.mob {
+            Some(m) if matches!(m.species(), Species::Slime | Species::MagmaCube) => m.extra.size.max(1) as f32,
+            _ => 1.0,
+        }
+    }
+
+    fn eye(&self, ty: &EntityType) -> f64 {
+        f64::from(self.size(ty)[1] * if ty.category == 3 { 0.9 } else { 0.85 })
+    }
+
+    /// How it looks, for drawing: from what it wears and is.
+    fn dress(&mut self, slot: usize, stack: Option<Stack>, items: &[Item]) {
+        self.worn[slot] = stack.as_ref().map(look::of);
+        self.hold(slot, items);
+    }
+
+    /// Tells its mob what it has there.
+    fn hold(&mut self, slot: usize, items: &[Item]) {
+        let Some(m) = &mut self.mob else { return };
+        let id = self.worn[slot];
+        let held = id.and_then(|i| items.get(look::item(i) as usize)).map(|i| mob::held(&i.key));
+        match slot {
+            0 | 1 => {
+                m.extra.hands[slot] = held;
+                m.extra.charged = self.worn[..2].iter().flatten().any(|i| look::get(*i).is_some_and(|l| l.charged > 0));
+            }
+            6 => m.extra.body = held,
+            _ => {}
+        }
+    }
+
+    /// A game tick of a client. `sits` is where it sits, if it does, and the body it sits on.
+    #[allow(clippy::too_many_arguments)]
+    fn tick(&mut self, ty: &EntityType, sits: Option<([f64; 3], Option<(f32, f32)>)>, ridden: bool, targets: [Option<[f64; 3]>; 3], own: Option<[f32; 3]>, party: bool, now: &Now, did: &mut Vec<MobEvent>) {
+        self.ticks += 1;
+        let at = sits.map_or_else(|| self.at(), |s| s.0);
+        let moved: [f64; 3] = std::array::from_fn(|i| at[i] - self.last[i]);
+        self.last = at;
+        self.ways[0] = self.ways[1];
+        if self.steps > 0 {
+            let k = 1.0 / self.steps as f32;
+            self.ways[1][0] += horizon_mobs::wrap(self.yaw - self.ways[1][0]) * k;
+            self.ways[1][1] += (self.pitch - self.ways[1][1]) * k;
+            self.steps -= 1;
+        }
+        self.shakes -= i32::from(self.shakes > 0);
+        if let Some(r) = &mut self.ride {
+            r.tick(now.time);
+        }
+        if let Some(d) = &mut self.dragon {
+            d.tick(at, moved, self.ways[1][0], &mut horizon_mobs::mob::Random::new(self.ticks.wrapping_mul(7919)), did);
+        }
+        if let Some(f) = &mut self.fangs {
+            *f -= 1;
+            if *f == 14 {
+                for _ in 0..12 {
+                    let mut r = horizon_mobs::mob::Random::new(did.len() as i32 * 31 + self.ticks);
+                    let mut f = |a: f64, b: f64| a + f64::from(r.next_float()) * b;
+                    let from = [at[0] + f(-1.0, 2.0) * f64::from(ty.width) * 0.5, at[1] + 0.05 + f(0.0, 1.0), at[2] + f(-1.0, 2.0) * f64::from(ty.width) * 0.5];
+                    let v = [f(-0.3, 0.6), 0.3 + f(0.0, 0.3), f(-0.3, 0.6)];
+                    did.push(MobEvent::Particle("crit", from, v));
+                }
+            }
+        }
+        let hurting = self.hurting();
+        let Some(m) = &mut self.mob else { return };
+        m.hurt = hurting;
+        let e = &mut m.extra;
+        (e.passenger, e.mount, e.ridden, e.leashed, e.party) = (self.rides.is_some(), self.rides.map(|r| r.on), ridden, self.leash.is_some(), party);
+        e.targets = targets;
+        e.bed = self.bed.filter(|_| self.pose == 2).map_or(0, |b| match world_state(now, b) {
+            Some(Odd::Bed(way) | Odd::Straw(way)) => [2, 3, 1, 4][way as usize & 3],
+            _ => 0,
+        });
+        let cell = at.map(|v| v.floor() as i32);
+        let wet = |y: i32| now.world.state(cell[0], y, cell[2]).map(|s| now.models.look(s).fluid).filter(|f| f.is_water());
+        let in_water = wet(cell[1]).is_some_and(|f| at[1] - f64::from(cell[1]) < f64::from(f.height())) || m.height > 1.0 && wet(cell[1] + 1).is_some();
+        let rain = now.rain > 0.2 && now.world.light_at(cell[0], cell[1] + 1, cell[2]).is_some_and(|l| l.0 == 15);
+        let around = mob::Around { position: DVec3::from_array(at), in_water, rain, game_time: now.time, vehicle: sits.and_then(|s| s.1), own, nether: now.nether, thunder: now.thunder > 0.9 };
+        m.tick(&around, did);
+        if matches!(m.species(), Species::Guardian | Species::ElderGuardian) {
+            horizon_mobs::guardian::look_at(m, targets[0].unwrap_or(now.eye.map(f64::from)));
+        }
+    }
+}
+
+fn world_state(now: &Now, b: [i32; 3]) -> Option<Odd> {
+    Some(now.blocks.get(now.world.state(b[0], b[1], b[2])?).odd)
 }
 
 impl More {
@@ -384,21 +568,56 @@ impl Happened {
     pub const MAGIC_CRIT: i8 = -3;
 }
 
+/// What an entity did by itself in its tick, to be heard or seen.
+pub struct Did {
+    pub kind: i32,
+    pub at: [f64; 3],
+    pub what: MobEvent,
+}
+
+/// The player, as others see it.
+pub struct Own {
+    pub id: i32,
+    pub kind: i32,
+    pub uuid: u128,
+    /// Where it was and is.
+    pub from: [f64; 3],
+    pub to: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub sneaking: bool,
+    pub on_ground: bool,
+    pub pose: i32,
+    pub bed: Option<[i32; 3]>,
+    pub worn: [Option<i32>; 8],
+    /// The hand it uses something with.
+    pub using: Option<i32>,
+    pub seat: Option<i32>,
+}
+
 #[derive(Default)]
 pub struct Around {
     pub map: HashMap<i32, Entity>,
     pub happened: Vec<Happened>,
+    pub did: Vec<Did>,
     pub taken: Vec<Taken>,
     /// Players' names and skins by their UUIDs.
     pub names: HashMap<u128, (String, Skin)>,
     /// What the pack knows of them.
     pub types: Arc<Vec<EntityType>>,
+    pub items: Arc<Vec<Item>>,
     pub registries: Arc<Vec<crate::pack::Registry>>,
     pub words: Arc<Words>,
     /// The server's order of those registries: our number by its own.
     pub orders: HashMap<String, Vec<u8>>,
     /// Paintings' names in the server's order.
     pub paintings: Vec<String>,
+    /// The level's own time, in ticks.
+    pub time: i64,
+    /// Where jukeboxes play.
+    pub music: Vec<[i32; 3]>,
+    /// The player's own entity.
+    pub me: Option<i32>,
 }
 
 impl Around {
@@ -406,12 +625,14 @@ impl Around {
     pub fn clear(&mut self) {
         self.map.clear();
         self.happened.clear();
+        self.did.clear();
+        self.music.clear();
     }
 
     /// Something happened to one of them.
     fn happens(&mut self, id: i32, event: i8) {
         let Some(e) = self.map.get(&id) else { return };
-        let size = self.types.get(e.kind as usize).map_or([0.6, 1.8], |t| [t.width, t.height]);
+        let size = self.types.get(e.kind as usize).map_or([0.6, 1.8], |t| e.size(t));
         let takes = e.moved.elapsed().as_secs_f64().max(0.05);
         self.happened.push(Happened {
             id,
@@ -419,7 +640,7 @@ impl Around {
             kind: e.kind,
             at: e.at(),
             size,
-            item: e.item.map(|i| i & !things::GLINT),
+            item: e.item.map(look::item),
             worn: e.worn,
             bangs: e.bangs.clone(),
             flies: std::array::from_fn(|i| (e.to[i] - e.from[i]) / (takes / 0.05).max(1.0)),
@@ -430,16 +651,29 @@ impl Around {
         }
     }
 
-    /// The player's own, for seeing it from outside: where it was and is, yaw and pitch, what it has on.
-    #[allow(clippy::too_many_arguments)]
-    pub fn own(&mut self, id: i32, kind: i32, uuid: u128, from: [f64; 3], to: [f64; 3], look: [f32; 2], sneaking: bool, pose: i32, bed: Option<[i32; 3]>, worn: [Option<i32>; 8]) {
+    /// The player's own, for seeing it from outside.
+    pub fn own(&mut self, o: Own) {
+        self.me = Some(o.id);
         let types = &self.types;
-        let e = self.map.entry(id).or_insert_with(|| {
-            let p = play::AddEntity { id, uuid, kind, position: to, velocity: [0.0; 3], pitch: 0, yaw: 0, head_yaw: 0, data: 0 };
-            Entity::new(&p, types.get(kind as usize))
+        let e = self.map.entry(o.id).or_insert_with(|| {
+            let p = play::AddEntity { id: o.id, uuid: o.uuid, kind: o.kind, position: o.to, velocity: [0.0; 3], pitch: 0, yaw: 0, head_yaw: 0, data: 0 };
+            Entity::new(&p, types.get(o.kind as usize))
         });
-        e.steer(from, to, look[0]);
-        (e.pitch, e.sneaking, e.pose, e.bed, e.worn) = (look[1], sneaking, pose, bed, worn);
+        e.steer(o.from, o.to, o.yaw, [false; 2]);
+        (e.pitch, e.sneaking, e.pose, e.bed) = (o.pitch, o.sneaking, o.pose, o.bed);
+        e.rides = o.seat.map(|on| e.rides.filter(|r| r.on == on).unwrap_or(Seat { on, n: 0, of: 1 }));
+        for slot in 0..6 {
+            if e.worn[slot] != o.worn[slot] {
+                e.worn[slot] = o.worn[slot];
+                e.hold(slot, &self.items);
+            }
+        }
+        let Some(m) = &mut e.mob else { return };
+        m.on_ground = o.on_ground;
+        if i32::from(m.extra.pose) != o.pose {
+            sync::set_pose(m, o.pose as u8);
+        }
+        m.use_item(o.using.is_some(), o.using == Some(1));
     }
 
     /// Whether it burns, and how frozen it is, out of 1.
@@ -448,9 +682,9 @@ impl Around {
     }
 
     /// Its arm swings.
-    pub fn struck(&mut self, id: i32) {
-        if let Some(e) = self.map.get_mut(&id) {
-            e.blow = Some(0.0);
+    pub fn struck(&mut self, id: i32, off_hand: bool) {
+        if let Some(m) = self.map.get_mut(&id).and_then(|e| e.mob.as_mut()) {
+            m.swing(off_hand);
         }
     }
 
@@ -468,22 +702,30 @@ impl Around {
     pub fn skin(&self, uuid: u128) -> Option<Skin> {
         self.names.get(&uuid).map(|n| n.1)
     }
+
+    /// Where the feet are of somebody who sits on something; on what the player steers, when it is
+    /// there.
+    pub fn seat(&self, rider: i32, steered: Option<([f64; 3], f32)>) -> Option<[f64; 3]> {
+        let e = self.map.get(&rider)?;
+        let on = self.map.get(&e.rides?.on)?;
+        Some(seat(on, self.types.get(on.kind as usize)?, e, self.types.get(e.kind as usize)?, steered, 1.0))
+    }
 }
 
 /// The entities around the player, shared by the network thread and the render loop.
 pub type Entities = Arc<Mutex<Around>>;
 
 /// Which map a thing is.
-pub fn map_of(s: &horizon_protocol::item::Stack) -> Option<i32> {
+pub fn map_of(s: &Stack) -> Option<i32> {
     match s.component(component::MAP_ID) {
         Some(Component::Int(id)) => Some(*id),
         _ => None,
     }
 }
 
-/// An item's number, marked if it is enchanted.
-fn marked(s: &horizon_protocol::item::Stack) -> i32 {
-    s.item | if crate::screen::seen(s).glint { things::GLINT } else { 0 }
+/// An item's number, with its sheen and its look.
+fn marked(s: &Stack) -> i32 {
+    look::of(s)
 }
 
 /// What the entity packets say.
@@ -495,11 +737,16 @@ pub fn track(entities: &Entities, packet: play::Clientbound) {
         play::Clientbound::Animate(p) if p.action == 5 => around.happens(p.id, Happened::MAGIC_CRIT),
         _ => {}
     }
-    let Around { map, names, types, registries, words, orders, taken, .. } = &mut *around;
+    let Around { map, names, types, registries, words, orders, taken, items, did, time, .. } = &mut *around;
     let turn = |v: i8| f32::from(v) * 360.0 / 256.0;
     match packet {
+        play::Clientbound::SetTime(p) => *time = p.game_time,
         play::Clientbound::AddEntity(p) => {
-            map.insert(p.id, Entity::new(&p, types.get(p.kind as usize)));
+            let mut e = Entity::new(&p, types.get(p.kind as usize));
+            if let Some(m) = e.mob.as_mut().filter(|m| m.avatar()) {
+                m.upside_down = names.get(&p.uuid).is_some_and(|n| matches!(n.0.as_str(), "Dinnerbone" | "Grumm"));
+            }
+            map.insert(p.id, e);
         }
         play::Clientbound::MoveEntityPos(play::MoveEntityPos(m))
         | play::Clientbound::MoveEntityPosRot(play::MoveEntityPosRot(m))
@@ -508,15 +755,17 @@ pub fn track(entities: &Entities, packet: play::Clientbound) {
                 if let Some(delta) = &m.delta {
                     e.go(delta.end(e.to));
                 }
-                e.on_ground = m.on_ground;
+                if let Some(mob) = &mut e.mob {
+                    mob.on_ground = m.on_ground;
+                }
                 if let Some((yaw, pitch)) = m.rotation {
-                    (e.yaw, e.pitch) = (turn(yaw), turn(pitch));
+                    e.turn(turn(yaw), turn(pitch));
                 }
             }
         }
         play::Clientbound::RotateHead(p) => {
-            if let Some(e) = map.get_mut(&p.id) {
-                e.head_yaw = turn(p.head_yaw);
+            if let Some(m) = map.get_mut(&p.id).and_then(|e| e.mob.as_mut()) {
+                m.look_head(turn(p.head_yaw));
             }
         }
         play::Clientbound::EntityPositionSync(p) => {
@@ -528,9 +777,12 @@ pub fn track(entities: &Entities, packet: play::Clientbound) {
             if let Some(e) = map.get_mut(&p.id) {
                 let was = [e.to[0], e.to[1], e.to[2]];
                 e.go(std::array::from_fn(|i| p.position[i] + if p.relatives & 1 << i != 0 { was[i] } else { 0.0 }));
-                e.yaw = p.yaw + if p.relatives & 8 != 0 { e.yaw } else { 0.0 };
-                e.pitch = p.pitch + if p.relatives & 16 != 0 { e.pitch } else { 0.0 };
-                e.on_ground = p.on_ground;
+                let yaw = p.yaw + if p.relatives & 8 != 0 { e.yaw } else { 0.0 };
+                let pitch = p.pitch + if p.relatives & 16 != 0 { e.pitch } else { 0.0 };
+                e.turn(yaw, pitch);
+                if let Some(m) = &mut e.mob {
+                    m.on_ground = p.on_ground;
+                }
             }
         }
         // It flies to who takes it.
@@ -543,38 +795,85 @@ pub fn track(entities: &Entities, packet: play::Clientbound) {
         play::Clientbound::DamageEvent(p) => {
             if let Some(e) = map.get_mut(&p.id) {
                 e.hurt = Some(Instant::now());
+                if let Some(m) = &mut e.mob {
+                    // LivingEntity.handleDamageEvent: it starts.
+                    m.limb_speed = 1.5;
+                }
+            }
+        }
+        play::Clientbound::EntityEvent(p) => {
+            let Some(e) = map.get_mut(&p.id) else { return };
+            let Some(ty) = types.get(e.kind as usize) else { return };
+            if let Some(m) = &mut e.mob {
+                match (m.species(), p.event) {
+                    (Species::Squid | Species::GlowSquid, 19) => horizon_mobs::aquatic::squid_cycle_event(m),
+                    (Species::Rabbit, 1) => horizon_mobs::rabbit::hop_event(m),
+                    (_, 3) => m.health = 0.0,
+                    _ => sync::entity_event(m, p.event as u8),
+                }
+            }
+            match (ty.name.as_str(), p.event) {
+                ("evoker_fangs", 4) => {
+                    e.fangs = Some(22);
+                    let pitch = 0.85 + (e.born.elapsed().subsec_nanos() % 1000) as f32 * 0.0002;
+                    did.push(Did { kind: e.kind, at: e.at(), what: MobEvent::Sound("entity.evoker_fangs.attack", 1.0, pitch) });
+                }
+                ("tnt_minecart", 10) => {
+                    if let Some(r) = &mut e.ride {
+                        r.fuse = Some(80);
+                    }
+                }
+                // It was hit, and sways.
+                ("armor_stand", 32) => e.shakes = 5,
+                _ => {}
+            }
+        }
+        play::Clientbound::SetEntityLink(p) => {
+            if let Some(e) = map.get_mut(&p.source) {
+                e.leash = (p.dest > 0).then_some(p.dest);
+            }
+        }
+        play::Clientbound::UpdateAttributes(p) => {
+            let Some(m) = map.get_mut(&p.id).and_then(|e| e.mob.as_mut()) else { return };
+            for a in &p.values {
+                let v = crate::overlay::attribute(a, &[]) as f32;
+                match a.attribute {
+                    MAX_HEALTH => m.max_health = v,
+                    SCALE => m.extra.model_scale = v,
+                    _ => {}
+                }
             }
         }
         play::Clientbound::SetEntityData(p) => {
             let Some(e) = map.get_mut(&p.id) else { return };
             let Some(ty) = types.get(e.kind as usize) else { return };
             for (slot, _, value) in p.values {
+                if let (Some(m), Some(v)) = (&mut e.mob, plain(&value)) {
+                    // Its crouching and looking are the player's own business.
+                    if !e.steered || !matches!(slot, 6 | 8) || e.more.is_some() || ty.category != 3 {
+                        horizon_mobs::data::apply(m, slot, v);
+                    }
+                }
                 if let Some((_, what)) = ty.slots.iter().find(|s| s.0 == slot) {
                     e.say(*what, &value, orders, registries);
                     continue;
                 }
+                e.say_thing(ty, slot, &value);
                 match (slot, value) {
                     (0, Value::Byte(flags)) => (e.burning, e.invisible, e.sneaking) = (flags & 1 != 0, flags & 0x20 != 0, flags & 2 != 0),
-                    (2, Value::OptText(name)) => e.name = name.map(|n| rich(&n, words)),
+                    (2, Value::OptText(name)) => {
+                        e.name = name.map(|n| rich(&n, words));
+                        if let Some(m) = &mut e.mob {
+                            m.upside_down = e.name.as_deref().is_some_and(|n| matches!(n, "Dinnerbone" | "Grumm"));
+                        }
+                    }
                     (3, Value::Bool(shows)) => e.name_shows = shows,
                     (6, Value::Id(pose)) => e.pose = pose,
                     (7, Value::Int(ticks)) => e.frozen = ticks,
-                    (14, Value::OptPos(bed)) if ty.category != 0 => e.bed = bed,
-                    (slot @ 8.., value) if e.more.is_some() => {
-                        if let (9, Value::Float(health)) = (slot, &value) {
-                            e.dead = (*health <= 0.0).then_some(0.0);
-                        } else {
-                            e.say_more(&ty.name, slot, &value, words);
-                        }
-                    }
-                    // A living thing's health.
-                    (9, Value::Float(health)) => {
-                        if health > 0.0 {
-                            e.dead = None;
-                        } else if e.dead.is_none() {
-                            e.dead = Some(0.0);
-                        }
-                    }
+                    (14, Value::OptPos(bed)) if e.mob.is_some() => e.bed = bed,
+                    (12 | 13, Value::Int(n)) if e.mob.is_some() => e.stuck[usize::from(slot - 12)] = n,
+                    (19 | 20, Value::Id(n) | Value::Int(n)) if ty.category == 3 => e.parrots[usize::from(slot - 19)] = n,
+                    (slot @ 8.., value) if e.more.is_some() => e.say_more(&ty.name, slot, &value, words),
                     (8, Value::Item(stack)) => {
                         if let Some(Component::Fireworks { explosions, .. }) = stack.as_ref().and_then(|s| s.component(component::FIREWORKS)) {
                             e.bangs.clone_from(explosions);
@@ -584,7 +883,6 @@ pub fn track(entities: &Entities, packet: play::Clientbound) {
                     }
                     // A rocket somebody glides with, one more than their number.
                     (9, Value::Id(v)) if ty.name == "firework_rocket" => e.number = v,
-                    (16, Value::Bool(baby)) => e.baby = baby,
                     (17, Value::Profile(p)) => {
                         let textures = p.properties.iter().find(|p| p.name == "textures").map(|p| p.value.as_str());
                         e.skin = Some(Skin::of(p.uuid.unwrap_or(0), textures));
@@ -595,38 +893,37 @@ pub fn track(entities: &Entities, packet: play::Clientbound) {
             }
         }
         play::Clientbound::SetPassengers(p) => {
-            for e in map.values_mut().filter(|e| e.rides == Some(p.vehicle)) {
+            for e in map.values_mut().filter(|e| e.rides.is_some_and(|r| r.on == p.vehicle)) {
                 // It gets off where it sat.
                 e.rides = None;
             }
-            for id in p.passengers {
+            let of = p.passengers.len();
+            for (n, id) in p.passengers.into_iter().enumerate() {
                 if let Some(e) = map.get_mut(&id) {
-                    e.rides = Some(p.vehicle);
+                    e.rides = Some(Seat { on: p.vehicle, n, of });
                 }
             }
         }
         play::Clientbound::SetEquipment(p) => {
             if let Some(e) = map.get_mut(&p.id) {
                 for (slot, stack) in p.slots {
-                    if let Some(w) = e.worn.get_mut(slot as usize) {
-                        *w = stack.map(|s| marked(&s));
+                    if (slot as usize) < e.worn.len() {
+                        e.dress(slot as usize, stack, items);
                     }
                 }
             }
         }
         play::Clientbound::Animate(p) => {
-            // 0: the main hand strikes.
-            if let Some(e) = map.get_mut(&p.id)
-                && p.action == 0
+            // 0: the main hand strikes, 3: the other.
+            if let Some(m) = map.get_mut(&p.id).and_then(|e| e.mob.as_mut())
+                && matches!(p.action, 0 | 3)
             {
-                e.blow = Some(0.0);
+                m.swing(p.action == 3);
             }
         }
         play::Clientbound::SwingAnimation(p) => {
-            if let Some(e) = map.get_mut(&p.id)
-                && p.hand == 0
-            {
-                e.blow = Some(0.0);
+            if let Some(m) = map.get_mut(&p.id).and_then(|e| e.mob.as_mut()) {
+                m.swing(p.hand != 0);
             }
         }
         play::Clientbound::RemoveEntities(p) => {
@@ -646,22 +943,127 @@ pub fn track(entities: &Entities, packet: play::Clientbound) {
     }
 }
 
+/// minecraft:attribute, by number.
+const MAX_HEALTH: i32 = 23;
+const SCALE: i32 = 29;
+
+/// What a tick knows of the world.
+pub struct Now<'a> {
+    pub world: &'a World,
+    pub blocks: &'a crate::pack::Blocks,
+    pub models: &'a Models,
+    pub rain: f32,
+    pub thunder: f32,
+    pub nether: bool,
+    pub time: i64,
+    pub eye: [f32; 3],
+}
+
+/// Mobs farther away than this only go where they are told.
+const ALIVE: f64 = 80.0;
+
 /// A game tick for all of them.
-pub fn tick(entities: &Entities) {
-    if let Ok(mut around) = entities.lock() {
-        around.map.values_mut().for_each(Entity::tick);
-        around.taken.retain(|t| t.at.elapsed().as_millis() < 150);
+pub fn tick(entities: &Entities, mut now: Now) {
+    let Ok(mut around) = entities.lock() else { return };
+    around.time += 1;
+    now.time = around.time;
+    let Around { map, types, taken, did, music, me, .. } = &mut *around;
+    taken.retain(|t| t.at.elapsed().as_millis() < 150);
+    // What they need to know of each other: who is sat on, whom guardians and withers look at, the dragon's
+    // crystal.
+    let ridden: Vec<i32> = map.values().filter_map(|e| Some(e.rides?.on)).collect();
+    let mut seen: Vec<(i32, [Option<[f64; 3]>; 3])> = Vec::new();
+    for (id, e) in &*map {
+        let ids = match e.mob.as_ref().map(|m| (m.species(), m.extra.ints)) {
+            Some((Species::Guardian | Species::ElderGuardian, n)) if n[0] != 0 => [n[0], 0, 0],
+            Some((Species::Wither, n)) if n[..3] != [0; 3] => [n[0], n[1], n[2]],
+            _ => continue,
+        };
+        let eye = |id: i32| {
+            let e = map.get(&id)?;
+            let [x, y, z] = e.at();
+            Some([x, y + e.eye(types.get(e.kind as usize)?), z])
+        };
+        seen.push((*id, ids.map(eye)));
     }
+    for id in map.iter().filter(|(_, e)| e.dragon.is_some()).map(|(id, _)| *id).collect::<Vec<_>>() {
+        let at = map[&id].at();
+        let far = |e: &Entity| (0..3).map(|i| (e.to[i] - at[i]).powi(2)).sum::<f64>();
+        let crystals = map.values().filter(|e| types.get(e.kind as usize).is_some_and(|t| t.stands == Stands::Crystal));
+        let near = crystals.filter(|e| far(e) < 32.0 * 32.0).min_by(|a, b| far(a).total_cmp(&far(b))).map(|e| e.to.map(|v| v as f32));
+        map.get_mut(&id).unwrap().crystal = near;
+    }
+    let mut list = Vec::new();
+    // Those who sit on others after those.
+    for riders in [false, true] {
+        let mut sits: Vec<(i32, [f64; 3], Option<(f32, f32)>)> = Vec::new();
+        if riders {
+            for (id, e) in &*map {
+                let Some(r) = e.rides else { continue };
+                let (Some(on), Some(ty)) = (map.get(&r.on), types.get(e.kind as usize)) else { continue };
+                let Some(on_type) = types.get(on.kind as usize) else { continue };
+                sits.push((*id, seat(on, on_type, e, ty, None, 1.0), on.mob.as_ref().map(|m| (m.previous_body_yaw, m.body_yaw))));
+            }
+        }
+        for (id, e) in map.iter_mut().filter(|(_, e)| e.rides.is_some() == riders) {
+            let Some(ty) = types.get(e.kind as usize) else { continue };
+            let sat = sits.iter().find(|s| s.0 == *id).map(|s| (s.1, s.2));
+            let at = e.to;
+            if (0..3).map(|i| (at[i] - f64::from(now.eye[i])).powi(2)).sum::<f64>() > ALIVE * ALIVE && e.dragon.is_none() {
+                e.last = at;
+                if let Some(m) = &mut e.mob {
+                    (m.position, m.velocity) = (DVec3::from_array(at), DVec3::ZERO);
+                }
+                continue;
+            }
+            let targets = seen.iter().find(|s| s.0 == *id).map_or([None; 3], |s| s.1);
+            let party = !music.is_empty() && music.iter().any(|b| (0..3).map(|i| (f64::from(b[i]) + 0.5 - at[i]).powi(2)).sum::<f64>() < 12.0);
+            let own = (Some(*id) == *me).then_some([e.yaw, e.yaw, e.pitch]);
+            e.tick(ty, sat, ridden.contains(id), targets, own, party, &now, &mut list);
+            let (kind, at) = (e.kind, e.last);
+            did.extend(list.drain(..).map(|what| Did { kind, at, what }));
+        }
+    }
+    if did.len() > 500 {
+        did.clear();
+    }
+}
+
+/// `Entity.positionRider`: where the feet of `e` are, on `on`.
+fn seat(on: &Entity, on_type: &EntityType, e: &Entity, ty: &EntityType, there: Option<([f64; 3], f32)>, partial: f32) -> [f64; 3] {
+    let p = there.map_or_else(|| on.at(), |t| t.0);
+    let (n, of) = e.rides.map_or((0, 1), |r| (r.n, r.of));
+    let animal = ty.category != 3 && e.mob.as_ref().is_some_and(|m| horizon_mobs::data::baby_slot(m.species()).is_some());
+    let (at, yaw) = match &on.mob {
+        Some(m) => (horizon_mobs::riders::passenger(m, n, of, animal), if on.steered { on.way(partial)[0] } else { horizon_mobs::anim::body_rot(m, partial) }),
+        None => {
+            let y = match on_type.stands {
+                Stands::Boat if on_type.name.contains("raft") => 0.8888889 * f64::from(on_type.height),
+                Stands::Boat => f64::from(on_type.height) / 3.0,
+                Stands::Minecart => 0.1875,
+                _ => f64::from(on_type.height),
+            };
+            // AbstractBoat.getPassengerAttachmentPoint
+            let mut z = if on_type.stands == Stands::Boat && on_type.name.contains("chest") { 0.15 } else { 0.0 };
+            if on_type.stands == Stands::Boat && of > 1 {
+                z = if n == 0 { 0.2 } else { -0.6 } + if animal { 0.2 } else { 0.0 };
+            }
+            ([0.0, y, z], on.way(partial)[0])
+        }
+    };
+    let yaw = there.map_or(yaw, |t| t.1);
+    let deep = match &e.mob {
+        Some(m) => horizon_mobs::riders::vehicle(m, on_type.width),
+        None => 0.0,
+    };
+    let (s, c) = (-f64::from(yaw).to_radians()).sin_cos();
+    [p[0] + at[0] * c + at[2] * s, p[1] + at[1] - deep, p[2] + at[2] * c - at[0] * s]
 }
 
 /// How far entities are drawn, in blocks.
 const REACH: f64 = 64.0;
-
-/// Sheep.createSheepColor: the dyes, three quarters as bright; white wool a little grey.
-const WOOL: [[u8; 3]; 16] = [
-    [231, 236, 236], [186, 96, 21], [149, 58, 141], [43, 134, 163], [190, 162, 45], [96, 149, 23], [182, 104, 127], [53, 59, 61],
-    [117, 117, 113], [16, 117, 117], [102, 37, 138], [45, 51, 127], [98, 63, 37], [70, 93, 16], [132, 34, 28], [21, 21, 24],
-];
+/// A dragon and its crystals farther.
+const FAR: f64 = 160.0;
 
 /// What drawing entities needs besides them.
 pub struct Scene<'a> {
@@ -673,14 +1075,20 @@ pub struct Scene<'a> {
     pub moving: &'a Moving,
     pub air: &'a Air,
     pub view_proj: &'a Mat4,
-    /// Ticks, for what keeps moving by itself.
+    /// Ticks, for what keeps moving by itself, and how far into this one.
     pub age: f32,
+    pub partial: f32,
     /// The sections that can be seen, a bit each by chunk, and the lowest one's bottom.
     pub open: &'a Grid<u64>,
     pub min_y: i32,
-    /// The player's own entity, and where its fishing line starts.
+    /// The player's own entity, what it looks at, and where its fishing line starts.
     pub me: i32,
+    pub aimed: Option<i32>,
+    /// The player is seen from outside.
+    pub outside: bool,
     pub rod: [f32; 3],
+    /// The top of the End's fountain.
+    pub podium: Option<i32>,
     pub paper: &'a crate::maps::Paper<'a>,
 }
 
@@ -693,45 +1101,24 @@ impl Scene<'_> {
             !(0..63).contains(&s) || mask >> s & 1 != 0
         })
     }
+
+    /// The light somewhere: the sky's and blocks'.
+    fn light(&self, p: [f32; 3]) -> [f32; 2] {
+        let c = p.map(|v| v.floor() as i32);
+        self.world.light_at(c[0], c[1], c[2]).map_or([15.0, 0.0], |l| [f32::from(l.0), f32::from(l.1)])
+    }
 }
 
 pub struct EntityRenderer {
     types: Arc<Vec<EntityType>>,
-    armour: Vec<u16>,
-    /// Scratch: where each part of the model at hand is.
-    places: Vec<Place>,
-}
-
-/// What drawing items needs, and where they are seen from.
-pub struct Things<'a> {
-    pub items: &'a [Item],
-    pub atlas: &'a Interface,
-    pub models: &'a Models,
-    pub moving: &'a Moving,
-    pub eye: [f32; 3],
-}
-
-/// How a model stands and moves.
-struct Pose {
-    root: Place,
-    walk: f32,
-    swing: f32,
-    head: [f32; 2],
-    /// Struck with the right hand: how far along, 0..1.
-    blow: f32,
-    sneaking: bool,
-    /// It sits on something.
-    riding: bool,
-    /// An armour stand's pose, what it has (arms 4, no plate 8), and its way.
-    stand: Option<([[f32; 3]; 6], u8, f32)>,
-    /// Holds something right, left.
-    holds: [bool; 2],
-    age: f32,
+    pub mobs: Mobs,
+    /// The player's figure in the inventory.
+    doll: Option<Box<Mob>>,
 }
 
 impl EntityRenderer {
-    pub fn new(types: Arc<Vec<EntityType>>, armour: Vec<u16>) -> EntityRenderer {
-        EntityRenderer { types, armour, places: Vec::new() }
+    pub fn new(types: Arc<Vec<EntityType>>, mobs: Mobs) -> EntityRenderer {
+        EntityRenderer { types, mobs, doll: None }
     }
 
     /// This frame's entities into `draw`. `me` is the player's own entity, `names` whether to write
@@ -740,74 +1127,93 @@ impl EntityRenderer {
         let frustum = Frustum::new(scene.view_proj);
         let types = self.types.clone();
         let Ok(around) = entities.lock() else { return };
+        self.mobs.begin();
         let eye = scene.air.eye;
+        let t = Things { items: scene.items, models: scene.models, moving: scene.moving, eye };
         // Shadows go together at the end, as names do: each way of drawing costs a change.
-        let mut shadows: Vec<([f32; 3], f32)> = Vec::new();
+        let mut shadows: Vec<([f32; 3], f32, f32)> = Vec::new();
         let mut tags: Vec<([f32; 3], &str, bool)> = Vec::new();
         for (id, e) in &around.map {
             let Some(ty) = types.get(e.kind as usize) else { continue };
-            let mut p = e.at();
-            if let Some(seat) = e.rides.and_then(|v| around.map.get(&v)) {
-                p = seat_on(seat, types.get(seat.kind as usize), ty);
-            }
-            if *id == me || (0..3).map(|i| (p[i] - f64::from(eye[i])).powi(2)).sum::<f64>() > REACH * REACH {
+            let at = where_is(e, ty, &around, scene.partial);
+            let reach = if matches!(ty.stands, Stands::Dragon | Stands::Crystal) { FAR } else { REACH };
+            if (0..3).map(|i| (at[i] - f64::from(eye[i])).powi(2)).sum::<f64>() > reach * reach {
                 continue;
             }
-            let p = p.map(|v| v as f32);
+            draw.phase(Phase::World);
+            if e.leash.is_some() {
+                leads(e, ty, at, &around, scene, draw);
+            }
+            if *id == me {
+                continue;
+            }
+            let p = at.map(|v| v as f32);
             let far = (0..3).map(|i| (p[i] - eye[i]).powi(2)).sum::<f32>();
-            let (mut tall, mut wide) = (ty.height, ty.width.max(1.0));
+            let [w, h] = e.size(ty);
+            let (mut tall, mut wide) = (h, w.max(1.0));
             if ty.name.ends_with("_display") {
                 // They may be anywhere near where they are.
                 (tall, wide) = (4.0, 4.0);
+            } else if reach == FAR {
+                (tall, wide) = (12.0, 12.0);
             }
-            if !scene.sees(p, tall) || !frustum.contains_box([p[0] - wide, p[1] - 0.5, p[2] - wide], [p[0] + wide, p[1] + tall + 1.0, p[2] + wide]) {
+            let target = e.mob.as_ref().and_then(|m| m.extra.targets[0].filter(|_| m.extra.flag && matches!(m.species(), Species::Guardian | Species::ElderGuardian)));
+            if let Some(to) = target {
+                beasts::guardian_beam(e.mob.as_ref().unwrap(), p, to, scene, draw);
+            }
+            if !(reach == FAR || scene.sees(p, tall)) || !frustum.contains_box([p[0] - wide, p[1] - 0.5, p[2] - wide], [p[0] + wide, p[1] + tall + 1.0, p[2] + wide]) {
                 continue;
             }
             // Players' names show, others' that should, or that are looked at.
-            let marker = e.more.as_ref().is_some_and(|m| ty.name == "armor_stand" && m.flags & 16 != 0);
-            let height = if marker { 0.0 } else { ty.height * if e.baby { 0.5 } else { 1.0 } };
-            let name = if ty.category == 3 { around.names.get(&e.uuid).map(|n| n.0.as_str()).filter(|_| !e.invisible) } else { e.name.as_deref().filter(|_| e.name_shows) };
+            let name = if ty.category == 3 { around.names.get(&e.uuid).map(|n| n.0.as_str()).filter(|_| !e.invisible) } else { e.name.as_deref().filter(|_| e.name_shows || scene.aimed == Some(*id)) };
             if let Some(name) = name.filter(|_| names && *id != scene.me && far < if e.sneaking { 1024.0 } else { 4096.0 }) {
-                tags.push(([p[0], p[1] + height + 0.5 - if e.sneaking { 0.25 } else { 0.0 }, p[2]], name, e.sneaking));
+                tags.push(([p[0], p[1] + h + 0.5 - if e.sneaking { 0.3 } else { 0.0 }, p[2]], name, e.sneaking));
             }
-            let at = [p[0], p[1] + ty.height * 0.85, p[2]].map(|v| v.floor() as i32);
-            let (sky, block) = scene.world.light_at(at[0], at[1], at[2]).unwrap_or((15, 0));
-            let mut light = scene.air.light(f32::from(sky), if e.burning { 15.0 } else { f32::from(block) });
-            if e.hurt.is_some_and(|t| t.elapsed().as_millis() < 500) || e.dead.is_some() {
-                // OverlayTexture: three tenths red.
-                light = [light[0] * 0.7 + 0.3, light[1] * 0.7, light[2] * 0.7];
+            let mut lamp = scene.light([p[0], p[1] + h * 0.85, p[2]]);
+            if e.burning {
+                lamp[1] = 15.0;
             }
-            draw.phase(Phase::World);
+            let light = scene.air.light(lamp[0], lamp[1]);
             match ty.name.as_str() {
                 "item" => {
-                    self.lying(e, p, light, scene, draw);
-                    shadows.push((p, 0.15));
+                    self.lying(*id, e, p, light, scene, draw);
+                    shadows.push((p, 0.15, 0.75));
                 }
-                "experience_orb" => orb(e, p, scene, draw),
-                "falling_block" | "tnt" => {
-                    let state = if ty.name == "tnt" && e.number != 0 { e.number } else { e.data };
-                    whole_block(state, &Place::moved(p[0] - 0.5, p[1], p[2] - 0.5), light, scene, draw);
+                "experience_orb" => {
+                    orb(e, p, scene, draw);
+                    shadows.push((p, 0.15, 0.75));
                 }
-                "text_display" | "block_display" | "item_display" => display(e, ty, p, light, scene, draw),
+                "falling_block" => {
+                    block(e.data, &Place::moved(p[0] - 0.5, p[1], p[2] - 0.5), light, &t, draw);
+                    shadows.push((p, 0.5, 1.0));
+                }
+                "tnt" => {
+                    tnt(e, p, light, &t, scene, draw);
+                    shadows.push((p, 0.5, 1.0));
+                }
+                "text_display" | "block_display" | "item_display" => display(e, ty, p, light, &t, scene, draw),
                 "item_frame" | "glow_item_frame" => frame(e, ty, p, light, scene, draw),
                 "painting" => painting(e, &around.paintings, p, scene, draw),
                 "lightning_bolt" => bolt(*id, p, draw),
                 "fishing_bobber" => bobber(e, p, light, &around, scene, draw),
-                _ if e.invisible => {
-                    // What it wears and holds still shows.
-                    if e.worn.iter().any(Option::is_some) {
-                        self.model(e, ty, p, light, scene, draw);
-                    }
-                    continue;
-                }
+                "dragon_fireball" => beasts::fireball(p, scene, draw),
+                "armor_stand" => self.living(e, ty, p, light, &around, &t, scene, draw),
+                _ if e.mob.is_some() => self.living(e, ty, p, light, &around, &t, scene, draw),
+                _ if e.invisible => {}
                 _ if ty.stands == Stands::Thrown => thrown(e, ty, p, light, scene, draw),
-                _ => self.model(e, ty, p, light, scene, draw),
+                _ => beasts::draw(&mut self.mobs, *id, e, ty, p, light, &t, scene, draw),
             }
-            if ty.category != 0 && e.dead.is_none() {
-                shadows.push((p, (ty.width * 0.6).min(1.0) * if e.baby { 0.5 } else { 1.0 }));
+            if let Some(m) = &e.mob
+                && m.death_time == 0
+                && !e.invisible
+            {
+                let (radius, dark) = shadow_of(m);
+                shadows.push((p, radius, dark));
+            } else if ty.stands == Stands::Boat || ty.stands == Stands::Minecart {
+                shadows.push((p, if ty.stands == Stands::Boat { 0.8 } else { 0.7 }, 1.0));
             }
-            if e.burning {
-                fire(p, ty, scene, draw);
+            if e.burning && (ty.category != 3 || e.mob.as_ref().is_none_or(|m| !m.extra.spectator)) {
+                fire(p, [w, h], scene, draw);
             }
         }
         for t in &around.taken {
@@ -817,17 +1223,16 @@ impl EntityRenderer {
             let k = (t.at.elapsed().as_secs_f64() / 0.15).min(1.0).powi(2);
             let tall = types.get(by.kind as usize).map_or(1.8, |t| f64::from(t.height)) * 0.45;
             let p = [0, 1, 2].map(|i| (a[i] + (b[i] + if i == 1 { tall } else { 0.0 } - a[i]) * k) as f32);
-            let c = p.map(|v| v.floor() as i32);
-            let (sky, block) = scene.world.light_at(c[0], c[1], c[2]).unwrap_or((15, 0));
+            let [sky, lamp] = scene.light(p);
             draw.phase(Phase::World);
             if t.orb {
                 orb(&t.entity, p, scene, draw);
             } else {
-                self.lying(&t.entity, p, scene.air.light(f32::from(sky), f32::from(block)), scene, draw);
+                self.lying(0, &t.entity, p, scene.air.light(sky, lamp), scene, draw);
             }
         }
-        for (p, radius) in shadows {
-            shadow(p, radius, scene, draw);
+        for (p, radius, dark) in shadows {
+            shadow(p, radius, dark, scene, draw);
         }
         // The farthest first: they are seen through.
         let from = |p: &[f32; 3]| (0..3).map(|i| (p[i] - eye[i]).powi(2)).sum::<f32>();
@@ -837,322 +1242,223 @@ impl EntityRenderer {
         }
     }
 
-    /// ItemEntityRenderer: it turns and bobs.
-    fn lying(&self, e: &Entity, p: [f32; 3], light: [f32; 3], scene: &Scene, draw: &mut Draw) {
-        let Some(item) = e.item else { return };
-        let age = e.born.elapsed().as_secs_f32() * 20.0;
-        let bob = (age / 10.0).sin() * 0.1 + 0.1;
-        let lift = scene.items.get((item & (things::GLINT - 1)) as usize).map_or(0.25, |i| i.poses[2][7] * 0.25);
-        let place = Place::all(&[Place::moved(p[0], p[1] + bob + lift, p[2]), Place::turned(1, (age / 20.0).to_degrees())]);
-        things::item(draw, scene.items, scene.atlas, scene.models, scene.moving, item, Where::Ground, &place, &Place::HERE, light);
-    }
-
-    fn model(&mut self, e: &Entity, ty: &EntityType, p: [f32; 3], light: [f32; 3], scene: &Scene, draw: &mut Draw) {
-        const PIXEL: f32 = 1.0 / 16.0;
-        // Babies without a model of their own are half as big; slimes as big as they say.
-        let small = e.more.as_ref().is_some_and(|m| ty.name == "armor_stand" && m.flags & 1 != 0);
-        let grown = !(e.baby || small) || !ty.baby.is_empty();
-        let size = match ty.name.as_str() {
-            "slime" | "magma_cube" | "sulfur_cube" => e.number.clamp(1, 16) as f32,
-            "phantom" => 1.0 + e.number.clamp(0, 64) as f32 * 0.15,
-            "giant" => 6.0,
-            _ if ty.category == 3 || ty.name == "mannequin" => 0.9375,
-            _ => 1.0,
-        };
-        let s = if grown { size } else { size * 0.5 };
-        let root = match ty.stands {
-            // Models stand on their heads, their feet 1.501 blocks below the top (LivingEntityRenderer).
-            Stands::Living | Stands::Dragon | Stands::Thrown => {
-                let stand = ty.name == "armor_stand";
-                let way = 180.0 - if stand { e.yaw } else { e.body } + if ty.stands == Stands::Dragon { 180.0 } else { 0.0 };
-                let mut list = vec![Place::moved(p[0], p[1] + if e.sneaking && e.pose != 2 { -0.125 } else { 0.0 }, p[2])];
-                let bed = e.bed.filter(|_| e.pose == 2).and_then(|b| match scene.blocks.get(scene.world.state(b[0], b[1], b[2])?).odd {
-                    Odd::Bed(way) | Odd::Straw(way) => Some(way),
-                    _ => None,
-                });
-                if e.pose == 2 {
-                    // LivingEntityRenderer.setupRotations: on its back, its head on the pillow.
-                    if let Some(way) = bed {
-                        let [x, z] = [[0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]][usize::from(way)];
-                        let off = ty.height * 0.9 - 0.1;
-                        list.push(Place::moved(-x * off, 0.0, -z * off));
-                    }
-                    let turn = bed.map_or(e.body, |w| [90.0, 0.0, 270.0, 180.0][usize::from(w)]);
-                    list.extend([Place::turned(1, turn), Place::turned(2, 90.0), Place::turned(1, 270.0)]);
-                } else {
-                    list.push(Place::turned(1, way));
-                }
-                if ty.category == 3 && e.pose == 1 {
-                    // AvatarRenderer.setupRotations: gliding and swimming, flat along the way.
-                    list.push(Place::turned(0, -90.0 - e.pitch));
-                } else if ty.category == 3 && matches!(e.pose, 3 | 4) {
-                    let c = [p[0], p[1] + 0.4, p[2]].map(|v| v.floor() as i32);
-                    let wet = scene.world.state(c[0], c[1], c[2]).is_some_and(|s| scene.models.look(s).fluid.is_water());
-                    list.extend([Place::turned(0, -90.0 - if wet { e.pitch } else { 0.0 }), Place::moved(0.0, -1.0, 0.3)]);
-                }
-                if let Some(t) = e.dead {
-                    // It falls over.
-                    list.push(Place::turned(2, ((t / 20.0 * 1.6).sqrt().min(1.0)) * 90.0));
-                }
-                list.extend([Place::scaled(-s, -s, s), Place::moved(0.0, -1.501, 0.0), Place::scaled(PIXEL, PIXEL, PIXEL)]);
-                Place::all(&list)
-            }
-            Stands::Boat | Stands::Minecart => Place::all(&[
-                Place::moved(p[0], p[1] + 0.375, p[2]),
-                Place::turned(1, 180.0 - e.yaw),
-                Place::scaled(-PIXEL, -PIXEL, PIXEL),
-                Place::turned(1, if ty.stands == Stands::Boat { 90.0 } else { 0.0 }),
-            ]),
-            Stands::Arrow => Place::all(&[
-                Place::moved(p[0], p[1], p[2]),
-                Place::turned(1, e.yaw - 90.0),
-                Place::turned(2, e.pitch + if ty.name == "trident" { 90.0 } else { 0.0 }),
-                Place::scaled(PIXEL, PIXEL, PIXEL),
-            ]),
-            Stands::Floats => Place::all(&[Place::moved(p[0], p[1], p[2]), Place::turned(1, -e.yaw), Place::turned(0, e.pitch), Place::scaled(-PIXEL, -PIXEL, PIXEL)]),
-        };
-        let pose = Pose {
-            root,
-            walk: e.walk,
-            swing: e.swing.min(1.0),
-            head: [if matches!(e.pose, 1 | 3) { -core::f32::consts::FRAC_PI_4 } else if e.pose == 2 { 0.0 } else { e.pitch.to_radians() }, ((e.head_yaw - e.body + 180.0).rem_euclid(360.0) - 180.0).to_radians()],
-            blow: e.blow.map_or(0.0, |t| t / 6.0),
-            sneaking: e.sneaking && e.pose != 2,
-            riding: e.rides.is_some(),
-            stand: e.more.as_ref().filter(|_| ty.name == "armor_stand").map(|m| (m.parts, m.flags, e.yaw)),
-            holds: [e.worn[0].is_some(), e.worn[1].is_some()],
-            age: scene.age,
-        };
-        let layers = if e.baby && !ty.baby.is_empty() { &ty.baby } else { &ty.grown };
-        let person = ty.category == 3 || matches!(ty.name.as_str(), "mannequin" | "zombie" | "husk" | "drowned" | "skeleton" | "stray" | "wither_skeleton" | "bogged" | "parched" | "piglin" | "piglin_brute" | "zombified_piglin" | "zombie_villager" | "armor_stand");
-        let things = Things { items: scene.items, atlas: scene.atlas, models: scene.models, moving: scene.moving, eye: scene.air.eye };
-        let looks = Looks { look: e.look, tame: e.tame, sheared: e.sheared, skin: e.skin.map_or_else(|| crate::skins::default(e.uuid), Skin::number), layers: if e.invisible { &[] } else { layers }, body: layers };
-        self.dressed(&looks, &e.worn, person && !e.baby, &pose, light, &things, draw);
-        if ty.stands == Stands::Boat && !ty.name.contains("raft") {
-            // No water shows inside.
-            let w = scene.atlas.sprites.get("white").map_or([0; 4], |s| s.at);
-            let at = |x: f32, z: f32| Vertex::of(pose.root.point([x, -3.0, z]), f32::from(w[0]) + 2.0, f32::from(w[1]) + 2.0, [255; 4]);
-            draw.quad(Img::Atlas, Mode::Mask, [at(-14.0, -8.0), at(14.0, -8.0), at(14.0, 8.0), at(-14.0, 8.0)]);
-        }
-        // What carts and riders carry.
-        if ty.stands == Stands::Minecart {
-            let state = match ty.name.as_str() {
-                "chest_minecart" => "chest",
-                "tnt_minecart" => "tnt",
-                "furnace_minecart" => "furnace",
-                "hopper_minecart" => "hopper",
-                "spawner_minecart" => "spawner",
-                "command_block_minecart" => "command_block",
-                _ => return,
-            };
-            let Some(item) = scene.items.iter().position(|i| i.key == state) else { return };
-            let place = Place::all(&[Place::moved(p[0], p[1] + 0.375, p[2]), Place::turned(1, 180.0 - e.yaw), Place::scaled(0.75, 0.75, 0.75), Place::moved(0.0, if state == "hopper" { 0.0625 } else { 0.375 }, 0.0), Place::turned(1, 90.0)]);
-            things::item(draw, scene.items, scene.atlas, scene.models, scene.moving, item as i32, Where::Plain, &place, &Place::HERE, light);
-        }
-    }
-
-    /// A model with what it wears and holds.
+    /// Anybody alive, and armour stands.
     #[allow(clippy::too_many_arguments)]
-    fn dressed(&mut self, looks: &Looks, worn: &[Option<i32>; 8], person: bool, pose: &Pose, light: [f32; 3], things: &Things, draw: &mut Draw) {
-        let mut hand = None;
-        let bodies = &things.models.bodies;
-        for layer in looks.layers {
-            let Some(model) = looks.model(layer, worn).and_then(|m| bodies.get(m as usize)) else { continue };
-            let dye = |c: [u8; 3]| std::array::from_fn(|i| light[i] * f32::from(c[i]) / 255.0);
-            let light = match layer.tint {
-                _ if layer.shine == 1 => [1.0; 3],
-                1 => dye(crate::fixtures::dye(looks.look[3] as usize)),
-                2 => dye(WOOL[(looks.look[3] & 15) as usize]),
-                3 => dye(crate::fixtures::dye(looks.look[1] as usize)),
-                4 => dye(crate::fixtures::dye(looks.look[2] as usize)),
-                _ => light,
+    fn living(&mut self, e: &Entity, ty: &EntityType, p: [f32; 3], light: [f32; 3], around: &Around, t: &Things, scene: &Scene, draw: &mut Draw) {
+        let part = scene.partial;
+        let (base, red, baby) = match &e.mob {
+            Some(m) => {
+                let down = if m.avatar() && m.extra.crouching { -0.125 * m.model_scale() } else { 0.0 };
+                let origin = glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1] + down, p[2]));
+                (Place::from(horizon_mobs::stance::base_transform_at(m, part, origin)), horizon_mobs::stance::red_overlay(m), m.is_baby())
+            }
+            None => {
+                let sway = e.shakes as f32 - part;
+                let sway = if sway > 0.0 { ((5.0 - sway) / 1.5 * core::f32::consts::PI).sin() * 3.0 } else { 0.0 };
+                let place = Place::all(&[Place::moved(p[0], p[1], p[2]), Place::turned(1, 180.0 - e.way(part)[0] + sway), Place::scaled(-1.0, -1.0, 1.0), Place::moved(0.0, -1.501, 0.0)]);
+                (place, false, e.more.as_ref().is_some_and(|m| m.flags & 1 != 0))
+            }
+        };
+        let person = ty.category == 3;
+        let skin = if person { around.names.get(&e.uuid).map(|n| n.1) } else { e.skin };
+        let name = if person { around.names.get(&e.uuid).map(|n| n.0.as_str()) } else { e.name.as_deref() };
+        let subject = Subject {
+            ty,
+            m: e.mob.as_deref(),
+            stand: e.more.as_ref().map(|m| (&m.parts, m.flags, e.way(part)[0])),
+            baby,
+            worn: &e.worn,
+            look: e.look,
+            skin: skin.map_or_else(|| crate::skins::default(e.uuid), Skin::number),
+            cape: skin.and_then(Skin::cape),
+            name: name.unwrap_or_default(),
+            unseen: e.invisible,
+            stuck: e.stuck,
+            parrots: e.parrots,
+            partial: part,
+        };
+        self.mobs.draw(&subject, base, light, red, t, draw);
+    }
+
+    /// ItemEntityRenderer: it turns and bobs, and there are several of many.
+    fn lying(&self, id: i32, e: &Entity, p: [f32; 3], light: [f32; 3], scene: &Scene, draw: &mut Draw) {
+        let Some(item) = e.item else { return };
+        let off = (id.wrapping_mul(31) & 0xFF) as f32 / 255.0 * core::f32::consts::TAU;
+        let age = e.born.elapsed().as_secs_f32() * 20.0;
+        let bob = (age / 10.0 + off).sin() * 0.1 + 0.1;
+        let shown = scene.items.get(look::item(item) as usize);
+        let lift = shown.map_or(0.25, |i| i.poses[2][7] * 0.25);
+        let flat = shown.is_some_and(|i| matches!(i.shape, crate::pack::Shape::Flat(_)));
+        let place = Place::all(&[Place::moved(p[0], p[1] + bob + lift, p[2]), Place::turned(1, (age / 20.0 + off).to_degrees())]);
+        let many = match e.number {
+            ..=1 => 1,
+            2..=16 => 2,
+            17..=32 => 3,
+            33..=48 => 4,
+            _ => 5,
+        };
+        let mut random = crate::math::Random::new(i64::from(item));
+        for n in 0..many {
+            // ItemClusterRenderState: the others lie about the first.
+            let place = if flat {
+                let z = (n as f32 - (many - 1) as f32 * 0.5) * 0.09375;
+                let (x, y) = if n > 0 { (random.between(-0.075, 0.075), random.between(-0.075, 0.075)) } else { (0.0, 0.0) };
+                place.mul(&Place::moved(x, y, z))
+            } else if n > 0 {
+                place.mul(&Place::moved(random.between(-0.15, 0.15), random.between(-0.15, 0.15), random.between(-0.15, 0.15)))
+            } else {
+                place
             };
-            draw_model(model, &mut self.places, pose, light, things.eye, if layer.shine == 2 { Mode::BlendSolid } else { Mode::Solid }, draw);
-            if hand.is_none() {
-                hand = Some(hands(model, &self.places));
-            }
-        }
-        // Somebody invisible still has hands.
-        if hand.is_none()
-            && let Some(model) = looks.body.first().and_then(|l| looks.model(l, worn)).and_then(|m| bodies.get(m as usize))
-        {
-            place_model(model, &mut self.places, pose);
-            hand = Some(hands(model, &self.places));
-        }
-        // Armour, which fits anything with a person's shape.
-        if person {
-            for item in worn[2..6].iter().flatten() {
-                let shines = item & things::GLINT != 0;
-                let Some((place, stuff)) = things.items.get((*item & (things::GLINT - 1)) as usize).and_then(|i| i.worn) else { continue };
-                let n = self.armour.get(stuff as usize * 4 + place as usize).copied().unwrap_or(0xFFFF);
-                let Some(model) = bodies.get(n as usize) else { continue };
-                // Undyed leather is brown.
-                let light = if stuff == 0 { [light[0] * 0.627, light[1] * 0.396, light[2] * 0.251] } else { light };
-                draw_model(model, &mut self.places, pose, light, things.eye, Mode::Solid, draw);
-                if shines {
-                    let s = 0.18 + 0.12 * (pose.age * 0.12).sin();
-                    draw_model(model, &mut self.places, pose, [s * 0.6, s * 0.3, s], things.eye, Mode::Glint, draw);
-                }
-            }
-            // A block or a head on the head (CustomHeadLayer).
-            if let Some(item) = worn[5].map(|i| i & (things::GLINT - 1)).filter(|i| things.items.get(*i as usize).is_some_and(|i| i.worn.is_none() && !matches!(i.shape, crate::pack::Shape::Flat(_))))
-                && let Some(model) = looks.body.first().and_then(|l| looks.model(l, worn)).and_then(|m| bodies.get(m as usize))
-                && let Some(head) = model.iter().position(|p| p.moves == Moves::Head)
-            {
-                place_model(model, &mut self.places, pose);
-                let is_head = matches!(things.items[item as usize].shape, crate::pack::Shape::Body(..));
-                let s = if is_head { 1.1875 } else { 0.625 };
-                let at = Place::all(&[self.places[head], Place::scaled(16.0, 16.0, 16.0), Place::moved(0.0, if is_head { 0.0 } else { -0.25 }, 0.0), Place::turned(1, if is_head { 0.0 } else { 180.0 }), Place::scaled(s, -s, -s), Place::moved(0.0, if is_head { 0.5 } else { 0.0 }, 0.0)]);
-                things::item(draw, things.items, things.atlas, things.models, things.moving, item, Where::Plain, &at, &Place::HERE, light);
-            }
-        }
-        // ItemInHandLayer.
-        for (side, place) in hand.into_iter().flatten().enumerate() {
-            let (Some(item), Some(place)) = (worn[side], place) else { continue };
-            let left = if side == 1 { -1.0 } else { 1.0 };
-            let at = Place::all(&[place, Place::scaled(16.0, 16.0, 16.0), Place::turned(0, -90.0), Place::turned(1, 180.0), Place::moved(left / 16.0, 0.125, -0.625)]);
-            let pose = if side == 1 { Where::HandLeft } else { Where::Hand };
-            things::item(draw, things.items, things.atlas, things.models, things.moving, item, pose, &at, &Place::HERE, light);
+            things::item(draw, scene.items, scene.models, scene.moving, item, Where::Ground, &place, &Place::HERE, light);
         }
     }
 
     /// The player's figure in the inventory: its feet's middle and size in the interface's pixels,
     /// and what it wears as entities do (InventoryScreen.renderEntityInInventory).
     #[allow(clippy::too_many_arguments)]
-    pub fn figure(&mut self, player: &EntityType, skin: u16, (x, y, tall): (f32, f32, f32), worn: &[Option<i32>; 8], age: f32, mut things: Things, draw: &mut Draw) {
-        let s = tall / 1.8;
+    pub fn figure(&mut self, player: &EntityType, skin: Option<Skin>, uuid: u128, (x, y, tall): (f32, f32, f32), worn: &[Option<i32>; 8], age: f32, mut t: Things, draw: &mut Draw) {
+        let doll = self.doll.get_or_insert_with(|| Box::new(Mob::new(0, "player", [0.6, 1.8], [0.0; 3], 0.0, 0.0, 0.0).expect("a player")));
         // It looks about a little, as Java's follows the mouse.
         let (yaw, pitch) = ((age * 0.013).sin() * 25.0, (age * 0.009).sin() * 8.0);
-        let root = Place::all(&[
-            Place::moved(x, y, 0.0),
-            Place::scaled(s, -s, s),
-            Place::turned(0, -pitch),
-            Place::turned(1, 180.0 - yaw * 0.6),
-            Place::scaled(-1.0, -1.0, 1.0),
-            Place::moved(0.0, -1.501, 0.0),
-            Place::scaled(1.0 / 16.0, 1.0 / 16.0, 1.0 / 16.0),
-        ]);
-        let pose = Pose { root, walk: 0.0, swing: 0.0, head: [pitch.to_radians(), (yaw * 0.4).to_radians()], blow: 0.0, sneaking: false, riding: false, stand: None, holds: [worn[0].is_some(), worn[1].is_some()], age };
-        things.eye = [x, y, 10_000.0];
+        (doll.body_yaw, doll.previous_body_yaw) = (yaw * 0.6, yaw * 0.6);
+        (doll.head_yaw, doll.previous_head_yaw) = (yaw, yaw);
+        (doll.head_pitch, doll.previous_head_pitch) = (pitch, pitch);
+        doll.age = age as i32;
+        for (slot, held) in doll.extra.hands.iter_mut().enumerate() {
+            *held = worn[slot].and_then(|i| t.items.get(look::item(i) as usize)).map(|i| mob::held(&i.key));
+        }
+        let s = tall / 1.8;
+        let origin = glam::Mat4::from_scale_rotation_translation(glam::Vec3::new(s, -s, s), glam::Quat::IDENTITY, glam::Vec3::new(x, y, 0.0)) * glam::Mat4::from_rotation_x(-pitch.to_radians());
+        let doll = &*doll;
+        let base = Place::from(horizon_mobs::stance::base_transform_at(doll, age.fract(), origin));
+        t.eye = [x, y, 10_000.0];
         draw.phase(Phase::Figure);
-        let looks = Looks { look: [0; 4], tame: false, sheared: false, skin, layers: &player.grown, body: &player.grown };
-        self.dressed(&looks, worn, true, &pose, [1.0; 3], &things, draw);
-    }
-
-    /// One of the player's own arms, with nothing in the hand (PlayerRenderer.renderRightHand).
-    #[allow(clippy::too_many_arguments)]
-    pub fn arm(&self, models: &Models, player: &EntityType, skin: u16, left: bool, place: &Place, turn: &Place, light: [f32; 3], draw: &mut Draw) {
-        let Some(model) = player.grown.first().and_then(|l| l.models.get(skin as usize)).and_then(|m| models.bodies.get(m.0 as usize)) else { return };
-        let Some(arm) = model.iter().position(|p| p.moves == if left { Moves::ArmOpposite } else { Moves::Arm }) else { return };
-        let mut places = vec![None; model.len()];
-        for (i, part) in model.iter().enumerate() {
-            let p = &part.pose;
-            let outer = match part.parent {
-                _ if i == arm => *place,
-                Some(q) => match places[q as usize] {
-                    Some(p) => p,
-                    None => continue,
-                },
-                None => continue,
-            };
-            let own = [p[3], p[4], p[5] + if i != arm { 0.0 } else if left { -0.1 } else { 0.1 }];
-            let here = outer.mul(&Place::pose([p[0] / 16.0, p[1] / 16.0, p[2] / 16.0], own, [p[6], p[7], p[8]]));
-            places[i] = Some(here);
-            sides(part, &here.mul(&Place::scaled(1.0 / 16.0, 1.0 / 16.0, 1.0 / 16.0)), turn, light, Some([0.0; 3]), Img::Entities, Mode::Solid, draw);
-        }
-    }
-}
-
-/// What decides which models an entity is drawn with.
-struct Looks<'a> {
-    look: [i32; 4],
-    tame: bool,
-    sheared: bool,
-    skin: u16,
-    layers: &'a [Layer],
-    /// The same, even if nobody can see them.
-    body: &'a [Layer],
-}
-
-impl Looks<'_> {
-    fn model(&self, l: &Layer, worn: &[Option<i32>; 8]) -> Option<u16> {
-        let shown = match l.when {
-            1 => self.tame,
-            2 => !self.sheared,
-            3 => worn[7].is_some(),
-            // Nitwits have no level.
-            4 => !matches!(self.look[1], 0 | 11),
-            5 => self.look[3] != 0,
-            _ => true,
+        let subject = Subject {
+            ty: player,
+            m: Some(doll),
+            stand: None,
+            baby: false,
+            worn,
+            look: [0; 4],
+            skin: skin.map_or_else(|| crate::skins::default(uuid), Skin::number),
+            cape: skin.and_then(Skin::cape),
+            name: "",
+            unseen: false,
+            stuck: [0; 2],
+            parrots: [0; 2],
+            partial: age.fract(),
         };
-        let n = match l.pick {
-            Pick::First => 0,
-            Pick::Variant => self.look[0],
-            Pick::Second => self.look[1],
-            Pick::Third => self.look[2],
-            Pick::Skin => i32::from(self.skin),
-            Pick::BodyItem => {
-                let item = worn[6]? & (things::GLINT - 1);
-                l.models.iter().position(|m| i32::from(m.1) == item)? as i32
-            }
-            Pick::Wolf => self.look[0] * 3 + i32::from(self.tame),
-            // Panda.getVariant: two of the genes show only when there are two of them.
-            Pick::Gene => if matches!(self.look[0], 4 | 5) && self.look[0] != self.look[1] { 0 } else { self.look[0] },
-        };
-        // A number from a newer game: the first will do.
-        l.models.get(n as usize).or(l.models.first()).map(|m| m.0).filter(|m| shown && *m != 0xFFFF)
+        self.mobs.draw(&subject, base, [1.0; 3], false, &t, draw);
     }
 }
 
-fn hands(model: &[EntityPart], places: &[Place]) -> [Option<Place>; 2] {
-    let part = |m: &[Moves]| model.iter().position(|p| m.contains(&p.moves)).map(|i| places[i]);
-    [part(&[Moves::Arm, Moves::ArmForward]), part(&[Moves::ArmOpposite])]
-}
-
-/// Where something sits on another: the top of it, less how far in it sits (EntityAttachments).
-/// How far above a thing's place somebody's feet are who sits on it.
-pub fn seat_height(s: &EntityType, ty: &EntityType) -> f64 {
-    let top = match s.name.as_str() {
-        n if matches!(s.stands, Stands::Boat) => if n.contains("raft") { 0.5 } else { 0.1875 },
-        _ if s.stands == Stands::Minecart => 0.1875,
-        "horse" | "skeleton_horse" | "zombie_horse" => 1.44,
-        "donkey" | "mule" => 1.11,
-        "pig" => 0.87,
-        "camel" | "camel_husk" => 2.0,
-        "strider" => 1.6,
-        _ => s.height,
+/// Where something is drawn: where it is, or where it sits.
+fn where_is(e: &Entity, ty: &EntityType, around: &Around, partial: f32) -> [f64; 3] {
+    let seat_of = |r: Seat| {
+        let on = around.map.get(&r.on)?;
+        Some((on, around.types.get(on.kind as usize)?))
     };
-    let deep = if ty.category == 3 || ty.name.ends_with("_display") || ty.name == "item" { if ty.category == 3 { 0.6 } else { 0.0 } } else if ty.height > 1.0 { 0.7 } else { 0.0 };
-    f64::from(top - deep)
-}
-
-/// Where somebody sits.
-fn seat_on(seat: &Entity, seat_type: Option<&EntityType>, ty: &EntityType) -> [f64; 3] {
-    let mut p = seat.at();
-    let Some(s) = seat_type else { return p };
-    p[1] += seat_height(s, ty);
-    if s.stands == Stands::Boat {
-        // One sits a little behind the middle.
-        let (sin, cos) = f64::from(seat.yaw).to_radians().sin_cos();
-        let back = if s.name.contains("chest") { 0.15 } else { 0.0 };
-        (p[0], p[2]) = (p[0] - sin * back, p[2] + cos * back);
+    match e.rides.and_then(seat_of) {
+        Some((on, on_type)) => seat(on, on_type, e, ty, None, partial),
+        None => e.at(),
     }
-    p
 }
 
-/// A block's model by itself.
-fn whole_block(state: i32, place: &Place, light: [f32; 3], scene: &Scene, draw: &mut Draw) {
-    let look = scene.models.look(state as u16);
-    things::block_sides(draw, scene.models.quads(&look, |_| 0).map(|q| (q, [255; 3])), scene.models, scene.moving, place, &Place::HERE, light);
-    if let Some(f) = usize::from(look.fixture).checked_sub(1).and_then(|i| scene.models.fixtures.get(i)).filter(|f| !matches!(f.what, crate::pack::What::Table)) {
-        for m in &f.models {
-            bare(scene.models, *m, &place.mul(&f.places[0]), light, Some(scene.air.eye), draw);
+/// How wide and dark the shadow of somebody is (each renderer's `shadowRadius`).
+fn shadow_of(m: &Mob) -> (f32, f32) {
+    use Species as S;
+    let wide = match m.species() {
+        S::Chicken | S::Rabbit | S::Silverfish | S::Endermite | S::Cod | S::Salmon | S::Frog | S::Armadillo | S::Vex | S::Parrot | S::TropicalFish => 0.3,
+        S::Bat | S::Pufferfish => 0.25,
+        S::Pig | S::Cow | S::Mooshroom | S::Goat | S::Sheep | S::Llama | S::TraderLlama | S::Panda | S::Camel | S::CamelHusk | S::Squid | S::GlowSquid | S::Axolotl | S::Dolphin => 0.7,
+        S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse => 0.75,
+        S::Wolf | S::Allay | S::Bee | S::Fox | S::Cat | S::Ocelot => 0.4,
+        S::Spider => 0.8,
+        S::CaveSpider => 0.56,
+        S::PolarBear => 0.9,
+        S::Hoglin | S::Zoglin | S::IronGolem | S::Turtle => 0.7,
+        S::Ravager | S::Sniffer => 1.1,
+        S::Phantom => 0.75,
+        S::ElderGuardian => 1.2,
+        S::Ghast => 1.5,
+        S::HappyGhast => 2.0,
+        S::Giant => 3.0,
+        S::Wither => 1.0,
+        S::Warden => 0.9,
+        S::Shulker => 0.0,
+        S::Slime | S::MagmaCube | S::SulfurCube => 0.25 * m.extra.size.max(1) as f32,
+        S::Tadpole => 0.14,
+        _ => 0.5,
+    };
+    (wide * m.model_scale() * if m.is_baby() { 0.5 } else { 1.0 }, 1.0)
+}
+
+/// TntRenderer: it swells and flashes.
+fn tnt(e: &Entity, p: [f32; 3], light: [f32; 3], t: &Things, scene: &Scene, draw: &mut Draw) {
+    let fuse = if e.number > 0 { e.number } else { 80 } - e.ticks;
+    let left = fuse as f32 - scene.partial + 1.0;
+    let s = if left < 10.0 { 1.0 + (1.0 - left / 10.0).clamp(0.0, 1.0).powi(4) * 0.3 } else { 1.0 };
+    let place = Place::all(&[Place::moved(p[0], p[1] + 0.5, p[2]), Place::scaled(s, s, s), Place::moved(-0.5, -0.5, -0.5)]);
+    let state = if e.data > 0 { e.data } else { t.items.iter().find(|i| i.key == "tnt").map_or(0, |i| i32::from(i.state)) };
+    block(state, &place, light, t, draw);
+    if fuse / 5 % 2 == 0 {
+        // OverlayTexture: white over it.
+        whitened(&place, scene, draw);
+    }
+}
+
+/// A white box a hair over a whole block.
+fn whitened(place: &Place, scene: &Scene, draw: &mut Draw) {
+    let w = scene.atlas.sprites.get("white").map_or([0; 4], |s| s.at);
+    let (u, v) = (f32::from(w[0]) + 2.0, f32::from(w[1]) + 2.0);
+    draw.phase(Phase::Late);
+    let (a, b) = (-0.003, 1.003);
+    for q in [
+        [[a, b, a], [a, b, b], [b, b, b], [b, b, a]], [[a, a, a], [b, a, a], [b, a, b], [a, a, b]], [[a, a, b], [b, a, b], [b, b, b], [a, b, b]],
+        [[b, a, a], [a, a, a], [a, b, a], [b, b, a]], [[b, a, b], [b, a, a], [b, b, a], [b, b, b]], [[a, a, a], [a, a, b], [a, b, b], [a, b, a]],
+    ] {
+        draw.quad(Img::Atlas, Mode::Blend, q.map(|c| Vertex::of(place.point(c), u, v, [255, 255, 255, 190])));
+    }
+    draw.phase(Phase::World);
+}
+
+/// LeashFeatureRenderer: from where leads hang on something to who holds them.
+fn leads(e: &Entity, ty: &EntityType, at: [f64; 3], around: &Around, scene: &Scene, draw: &mut Draw) {
+    let part = scene.partial;
+    let Some((holder, by)) = e.leash.and_then(|id| Some((id, around.map.get(&id)?))) else { return };
+    let Some(by_type) = around.types.get(by.kind as usize) else { return };
+    let p = where_is(by, by_type, around, part);
+    let four = beasts::leads_to(by, p, part);
+    let (from, n) = beasts::leads_of(e, ty, at, four.is_some(), part);
+    let turned = |v: [f64; 3], pitch: f64, yaw: f64| {
+        let (s, c) = (-pitch).to_radians().sin_cos();
+        let v = [v[0], v[1] * c + v[2] * s, v[2] * c - v[1] * s];
+        let (s, c) = (-yaw).to_radians().sin_cos();
+        [v[0] * c + v[2] * s, v[1], v[2] * c - v[0] * s]
+    };
+    let to = match &by.mob {
+        _ if by_type.name == "leash_knot" => [p[0], p[1] + 0.2, p[2]],
+        Some(m) if m.avatar() => {
+            let side = if m.main_arm_left() { 1.0 } else { -1.0 };
+            if holder == scene.me && !scene.outside {
+                let o = turned([0.39 * side, -0.6, 0.3], f64::from(by.pitch), f64::from(by.yaw));
+                std::array::from_fn(|i| f64::from(scene.air.eye[i]) + o[i])
+            } else {
+                let o = turned([0.22 * side, f64::from(m.height()) - 1.0, if m.extra.crouching { -0.2 } else { 0.07 }], 0.0, f64::from(horizon_mobs::anim::body_rot(m, part)));
+                std::array::from_fn(|i| p[i] + o[i])
+            }
         }
+        Some(_) => [p[0], p[1] + by.eye(by_type) * 0.7, p[2]],
+        None => [p[0], p[1] + f64::from(by_type.height) * 0.7, p[2]],
+    };
+    for i in 0..n {
+        let (a, b) = (from[i].map(|v| v as f32), four.map_or(to, |f| f[i]).map(|v| v as f32));
+        beasts::lead((a, scene.light(a)), (b, scene.light(b)), n == 1, scene, draw);
     }
 }
 
 /// The eye's way as turns: what always faces it has these.
-fn towards_eye(p: [f32; 3], eye: [f32; 3]) -> (f32, f32) {
+pub fn towards_eye(p: [f32; 3], eye: [f32; 3]) -> (f32, f32) {
     let d: [f32; 3] = std::array::from_fn(|i| eye[i] - p[i]);
     (d[0].atan2(d[2]).to_degrees(), -d[1].atan2((d[0] * d[0] + d[2] * d[2]).sqrt()).to_degrees())
 }
@@ -1162,16 +1468,16 @@ fn thrown(e: &Entity, ty: &EntityType, p: [f32; 3], light: [f32; 3], scene: &Sce
     let Some(item) = e.item else { return };
     let (yaw, pitch) = towards_eye(p, scene.air.eye);
     let (s, bright) = match ty.name.as_str() {
-        "fireball" | "dragon_fireball" => (3.0, true),
+        "fireball" => (3.0, true),
         "small_fireball" => (0.75, true),
         _ => (1.0, false),
     };
     let place = Place::all(&[Place::moved(p[0], p[1] + ty.height * 0.5, p[2]), Place::turned(1, yaw), Place::turned(0, pitch), Place::scaled(s, s, s)]);
-    things::item(draw, scene.items, scene.atlas, scene.models, scene.moving, item, Where::Ground, &place, &Place::HERE, if bright { [1.0; 3] } else { light });
+    things::item(draw, scene.items, scene.models, scene.moving, item, Where::Ground, &place, &Place::HERE, if bright { [1.0; 3] } else { light });
 }
 
 /// DisplayRenderer.
-fn display(e: &Entity, ty: &EntityType, p: [f32; 3], light: [f32; 3], scene: &Scene, draw: &mut Draw) {
+fn display(e: &Entity, ty: &EntityType, p: [f32; 3], light: [f32; 3], t: &Things, scene: &Scene, draw: &mut Draw) {
     let Some(m) = &e.more else { return };
     let far = (0..3).map(|i| (p[i] - scene.air.eye[i]).powi(2)).sum::<f32>().sqrt();
     if far > m.reach * 64.0 {
@@ -1179,15 +1485,16 @@ fn display(e: &Entity, ty: &EntityType, p: [f32; 3], light: [f32; 3], scene: &Sc
     }
     let light = if m.bright >= 0 { scene.air.light((m.bright >> 20 & 15) as f32, (m.bright >> 4 & 15) as f32) } else { light };
     let (to_yaw, to_pitch) = towards_eye(p, scene.air.eye);
+    let [yaw, pitch] = e.way(scene.partial);
     let (yaw, pitch) = match m.billboard {
-        1 => (to_yaw, e.pitch),
-        2 => (-e.yaw, to_pitch),
+        1 => (to_yaw, pitch),
+        2 => (-yaw, to_pitch),
         3 => (to_yaw, to_pitch),
-        _ => (-e.yaw, e.pitch),
+        _ => (-yaw, pitch),
     };
     let place = Place::all(&[Place::moved(p[0], p[1], p[2]), Place::turned(1, yaw), Place::turned(0, pitch), m.now().place()]);
     match ty.name.as_str() {
-        "block_display" => whole_block(e.number, &place, light, scene, draw),
+        "block_display" => block(e.number, &place, light, t, draw),
         "item_display" => {
             let Some(item) = e.item else { return };
             let at = match m.turn {
@@ -1199,7 +1506,7 @@ fn display(e: &Entity, ty: &EntityType, p: [f32; 3], light: [f32; 3], scene: &Sc
                 8 => Where::Fixed,
                 _ => Where::Plain,
             };
-            things::item(draw, scene.items, scene.atlas, scene.models, scene.moving, item, at, &place.mul(&Place::turned(1, 180.0)), &Place::HERE, light);
+            things::item(draw, scene.items, scene.models, scene.moving, item, at, &place.mul(&Place::turned(1, 180.0)), &Place::HERE, light);
         }
         _ => {
             // TextDisplayRenderer.
@@ -1287,7 +1594,7 @@ fn frame(e: &Entity, ty: &EntityType, p: [f32; 3], light: [f32; 3], scene: &Scen
         return;
     }
     let place = Place::all(&[place, out, Place::turned(2, m.turn as f32 * 45.0), Place::scaled(0.5, 0.5, 0.5)]);
-    things::item(draw, scene.items, scene.atlas, scene.models, scene.moving, item, Where::Fixed, &place, &Place::HERE, if glows { [1.0; 3] } else { light });
+    things::item(draw, scene.items, scene.models, scene.moving, item, Where::Fixed, &place, &Place::HERE, if glows { [1.0; 3] } else { light });
 }
 
 /// PaintingRenderer.
@@ -1362,18 +1669,22 @@ fn bobber(e: &Entity, p: [f32; 3], light: [f32; 3], around: &Around, scene: &Sce
     let (right, up) = facing(p, scene.air.eye);
     let c = things::lit(light, 1.0);
     let at = |a: f32, b: f32, s: f32, t: f32| Vertex::of(std::array::from_fn(|i| p[i] + (right[i] * a + up[i] * b) * 0.5), u + s * w, v + t * h, c);
-    draw.quad(Img::Entities, Mode::Solid, [at(-0.5, 0.0, 0.0, 1.0), at(0.5, 0.0, 1.0, 1.0), at(0.5, 1.0, 1.0, 0.0), at(-0.5, 1.0, 0.0, 0.0)]);
+    draw.quad(Img::Entities, Mode::Solid, [at(-0.5, -0.5, 0.0, 1.0), at(0.5, -0.5, 1.0, 1.0), at(0.5, 0.5, 1.0, 0.0), at(-0.5, 0.5, 0.0, 0.0)]);
     // From the owner's hand, or from in front of the eye when it is the player.
-    let hand = match around.map.get(&e.data) {
-        Some(o) if e.data != scene.me => {
-            let (s, c) = o.body.to_radians().sin_cos();
+    let hand = match around.map.get(&e.data).and_then(|o| Some((o, o.mob.as_ref()?))) {
+        Some((o, m)) if e.data != scene.me || scene.outside => {
+            let (s, c) = horizon_mobs::anim::body_rot(m, scene.partial).to_radians().sin_cos();
+            let k = m.model_scale();
+            let rod = m.extra.hands[0].is_some_and(|h| h.ends_with("fishing_rod"));
+            let side = if rod == m.main_arm_left() { -0.35 } else { 0.35 } * k;
             let a = o.at().map(|v| v as f32);
-            [a[0] - c * 0.35 - s * 0.8, a[1] + 1.1, a[2] - s * 0.35 + c * 0.8]
+            let eye = a[1] + if m.extra.crouching { 1.27 - 0.1875 } else { 1.62 } * k;
+            [a[0] - c * side - s * 0.8 * k, eye - 0.45 * k, a[2] - s * side + c * 0.8 * k]
         }
         _ => scene.rod,
     };
     let (from, to) = (hand, [p[0], p[1] + 0.25, p[2]]);
-    let point = |t: f32| -> [f32; 3] { [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * (t * t + t) * 0.5, from[2] + (to[2] - from[2]) * t] };
+    let point = |t: f32| -> [f32; 3] { [to[0] + (from[0] - to[0]) * t, to[1] + (from[1] - to[1]) * (t * t + t) * 0.5, to[2] + (from[2] - to[2]) * t] };
     for n in 0..16 {
         let (a, b) = (point(n as f32 / 16.0), point((n + 1) as f32 / 16.0));
         let far = (0..3).map(|i| (a[i] - scene.air.eye[i]).powi(2)).sum::<f32>().sqrt();
@@ -1383,206 +1694,8 @@ fn bobber(e: &Entity, p: [f32; 3], light: [f32; 3], around: &Around, scene: &Sce
     }
 }
 
-/// A model just as it is made, at `place`.
-pub fn bare(models: &Models, model: u16, place: &Place, light: [f32; 3], eye: Option<[f32; 3]>, draw: &mut Draw) {
-    let Some(parts) = models.bodies.get(model as usize) else { return };
-    let mut places: [Place; 32] = [*place; 32];
-    for (i, part) in parts.iter().enumerate().take(32) {
-        let p = &part.pose;
-        let outer = part.parent.map_or(*place, |q| places[q as usize & 31]);
-        places[i] = outer.mul(&Place::pose([p[0], p[1], p[2]], [p[3], p[4], p[5]], [p[6], p[7], p[8]]));
-        sides(part, &places[i], &Place::HERE, light, eye, Img::Entities, Mode::Solid, draw);
-    }
-}
-
-/// As [`bare`], in the hand's space: `turn` takes its directions to the lamps.
-pub fn bare_turned(models: &Models, model: u16, place: &Place, turn: &Place, light: [f32; 3], draw: &mut Draw) {
-    let Some(parts) = models.bodies.get(model as usize) else { return };
-    let mut places: [Place; 32] = [*place; 32];
-    for (i, part) in parts.iter().enumerate().take(32) {
-        let p = &part.pose;
-        let outer = part.parent.map_or(*place, |q| places[q as usize & 31]);
-        places[i] = outer.mul(&Place::pose([p[0], p[1], p[2]], [p[3], p[4], p[5]], [p[6], p[7], p[8]]));
-        sides(part, &places[i], turn, light, Some([0.0; 3]), Img::Entities, Mode::Solid, draw);
-    }
-}
-
-/// A part's sides. What can be is worked out in the part's own space: which sides face the eye, and
-/// how the lamps fall on them. (No roots: this processor has none.)
-#[allow(clippy::too_many_arguments)]
-pub fn sides(part: &EntityPart, place: &Place, turn: &Place, light: [f32; 3], eye: Option<[f32; 3]>, img: Img, mode: Mode, draw: &mut Draw) {
-    if part.quads.is_empty() || place.0.iter().all(|r| r[..3] == [0.0; 3]) {
-        return;
-    }
-    let m = &place.0;
-    // Columns: what the part's own directions become. Their length is the model's scale, squared here.
-    let dot = |i: usize, v: [f32; 3]| m[0][i] * v[0] + m[1][i] * v[1] + m[2][i] * v[2];
-    let size = dot(0, [m[0][0], m[1][0], m[2][0]]).max(1.0e-12);
-    let all = eye.is_none();
-    let eye = eye.unwrap_or_default();
-    let away = [eye[0] - m[0][3], eye[1] - m[1][3], eye[2] - m[2][3]];
-    let eye: [f32; 3] = std::array::from_fn(|i| dot(i, away) / size);
-    // The lamps, brought into the part's space: turned back, and evened out for its scale.
-    let even = 0.6 * fast_inverse_root(size);
-    let lamp = |l: [f32; 3]| -> [f32; 3] {
-        let t = &turn.0;
-        let l = std::array::from_fn(|i| t[0][i] * l[0] + t[1][i] * l[1] + t[2][i] * l[2]);
-        std::array::from_fn(|i| dot(i, l) * even)
-    };
-    let (a, b) = (lamp([0.1617, 0.8085, -0.5659]), lamp([-0.1617, 0.8085, 0.5659]));
-    let light = light.map(|l| l.min(1.0) * 255.0);
-    let Some(room) = draw.room(part.quads.len()) else { return };
-    let mut n = 0;
-    for q in &part.quads {
-        let (w, c) = (q.normal, q.corners[0].0);
-        if !all && w[0] * (eye[0] - c[0]) + w[1] * (eye[1] - c[1]) + w[2] * (eye[2] - c[2]) <= 0.0 {
-            continue;
-        }
-        let on = |l: &[f32; 3]| (w[0] * l[0] + w[1] * l[1] + w[2] * l[2]).max(0.0);
-        let shade = (0.4 + on(&a) + on(&b)).min(1.0);
-        let color = [(light[0] * shade) as u8, (light[1] * shade) as u8, (light[2] * shade) as u8, 255];
-        let to = &mut room[n];
-        for (v, (p, uv)) in to.iter_mut().zip(&q.corners) {
-            v.pos = place.point(*p);
-            v.uv = *uv;
-            v.layer = 0;
-            v.color = color;
-        }
-        n += 1;
-    }
-    draw.took(img, mode, n);
-}
-
-/// One over the root of `x`, near enough for light.
-fn fast_inverse_root(x: f32) -> f32 {
-    let y = f32::from_bits(0x5F37_59DF - (x.to_bits() >> 1));
-    let y = y * (1.5 - 0.5 * x * y * y);
-    y * (1.5 - 0.5 * x * y * y)
-}
-
-/// One model's sides.
-fn draw_model(model: &[EntityPart], places: &mut Vec<Place>, pose: &Pose, light: [f32; 3], eye: [f32; 3], mode: Mode, draw: &mut Draw) {
-    place_model(model, places, pose);
-    for (part, place) in model.iter().zip(places.iter()) {
-        sides(part, place, &Place::HERE, light, Some(eye), Img::Entities, mode, draw);
-    }
-}
-
-/// Where a model's parts are, in its pose.
-fn place_model(model: &[EntityPart], places: &mut Vec<Place>, pose: &Pose) {
-    let leg = (pose.walk * 0.6662).cos() * 1.4 * pose.swing;
-    let sway = [(pose.age * 0.09).cos() * 0.05 + 0.05, (pose.age * 0.067).sin() * 0.05];
-    let person = model.iter().any(|p| p.moves == Moves::Body);
-    let pi = core::f32::consts::PI;
-    // HumanoidModel.setupAttackAnimation.
-    let (blow, twist) = (pose.blow, (pose.blow.sqrt() * 2.0 * pi).sin() * 0.2);
-    places.clear();
-    for part in model {
-        let p = &part.pose;
-        let (mut at, mut turn) = ([p[0], p[1], p[2]], [p[3], p[4], p[5]]);
-        let bent = pose.sneaking && person;
-        let holding = |side: usize, turn: &mut [f32; 3]| {
-            if pose.holds[side] {
-                turn[0] = turn[0] * 0.5 - pi / 10.0;
-            }
-            let out = if side == 0 { 1.0 } else { -1.0 };
-            turn[2] += sway[0] * out;
-            turn[0] += sway[1] * out;
-        };
-        match part.moves {
-            Moves::Still | Moves::Plate => {}
-            Moves::Head => {
-                turn[0] += pose.head[0];
-                turn[1] += pose.head[1];
-                at[1] += if bent { 4.2 } else { 0.0 };
-            }
-            Moves::Leg => turn[0] += leg,
-            Moves::LegOpposite => turn[0] -= leg,
-            Moves::Arm => {
-                turn[0] -= leg / 1.4;
-                if person {
-                    holding(0, &mut turn);
-                }
-                if blow > 0.0 {
-                    let f = 1.0 - (1.0 - blow).powi(4);
-                    let (a, b) = ((f * pi).sin(), (blow * pi).sin() * -(pose.head[0] - 0.7) * 0.75);
-                    turn[0] -= a * 1.2 + b;
-                    turn[1] += twist * 2.0;
-                    turn[2] += (blow * pi).sin() * -0.4;
-                }
-            }
-            Moves::ArmOpposite => {
-                turn[0] += leg / 1.4;
-                if person {
-                    holding(1, &mut turn);
-                }
-            }
-            Moves::ArmForward => turn[0] = -pi / 2.0 - (blow * pi).sin() * 1.2,
-            Moves::Body => {
-                turn[1] += twist;
-                if bent {
-                    turn[0] = 0.5;
-                    at[1] += 3.2;
-                }
-            }
-        }
-        if pose.riding && person {
-            // HumanoidModel: sitting.
-            match part.moves {
-                Moves::Leg => turn = [-1.413_716_7, pi / 10.0, 0.078_539_82],
-                Moves::LegOpposite => turn = [-1.413_716_7, -pi / 10.0, -0.078_539_82],
-                Moves::Arm | Moves::ArmOpposite => turn[0] -= pi / 5.0,
-                _ => {}
-            }
-        }
-        let mut size = [p[6], p[7], p[8]];
-        if let Some((parts, flags, way)) = &pose.stand {
-            let n = match part.moves {
-                Moves::Head => Some(0),
-                Moves::Body => Some(1),
-                Moves::ArmOpposite => Some(2),
-                Moves::Arm => Some(3),
-                Moves::LegOpposite => Some(4),
-                Moves::Leg => Some(5),
-                Moves::Still | Moves::ArmForward | Moves::Plate => None,
-            };
-            if part.moves == Moves::Plate {
-                turn[1] = -way.to_radians();
-            }
-            let hidden = match part.moves {
-                Moves::Arm | Moves::ArmOpposite => flags & 4 == 0,
-                Moves::Plate => flags & 8 != 0,
-                _ => false,
-            };
-            if hidden {
-                size = [0.0; 3];
-                at = [0.0; 3];
-            }
-            if let Some(n) = n {
-                turn = parts[n].map(f32::to_radians);
-            }
-        }
-        if bent {
-            match part.moves {
-                Moves::Leg | Moves::LegOpposite => {
-                    at[2] += 4.0;
-                    at[1] += 0.2;
-                }
-                Moves::Arm | Moves::ArmOpposite => {
-                    turn[0] += 0.4;
-                    at[1] += 3.2;
-                }
-                _ => {}
-            }
-        }
-        let own = Place::pose(at, turn, size);
-        let place = part.parent.and_then(|i| places.get(i as usize)).unwrap_or(&pose.root).mul(&own);
-        places.push(place);
-    }
-}
-
 /// The round shadow under something, on the solid blocks up to two below it.
-fn shadow(p: [f32; 3], radius: f32, scene: &Scene, draw: &mut Draw) {
+fn shadow(p: [f32; 3], radius: f32, strong: f32, scene: &Scene, draw: &mut Draw) {
     let Some(s) = scene.atlas.sprites.get("misc/shadow") else { return };
     let [u, v, w, h] = s.at.map(f32::from);
     draw.phase(Phase::World);
@@ -1595,7 +1708,7 @@ fn shadow(p: [f32; 3], radius: f32, scene: &Scene, draw: &mut Draw) {
                 }
                 let top = (y + 1) as f32;
                 let light = scene.world.light_at(x, y + 1, z).map_or(15, |l| l.0.max(l.1));
-                let dark = ((1.0 - (p[1] - top) * 0.5) * 0.5 * (0.3 + f32::from(light) / 15.0 * 0.7)).clamp(0.0, 1.0);
+                let dark = ((1.0 - (p[1] - top) * 0.5) * 0.5 * (0.3 + f32::from(light) / 15.0 * 0.7) * strong).clamp(0.0, 1.0);
                 let (x0, x1) = ((x as f32).max(p[0] - radius), ((x + 1) as f32).min(p[0] + radius));
                 let (z0, z1) = ((z as f32).max(p[2] - radius), ((z + 1) as f32).min(p[2] + radius));
                 let at = |x: f32, z: f32| {
@@ -1623,15 +1736,15 @@ fn orb(e: &Entity, p: [f32; 3], scene: &Scene, draw: &mut Draw) {
 }
 
 /// Flames round something that burns (FlameFeatureRenderer), facing the eye.
-fn fire(p: [f32; 3], ty: &EntityType, scene: &Scene, draw: &mut Draw) {
-    let w = ty.width * 1.4;
+fn fire(p: [f32; 3], [wide, tall]: [f32; 2], scene: &Scene, draw: &mut Draw) {
+    let w = wide * 1.4;
     let (right, _) = facing([p[0], scene.air.eye[1], p[2]], scene.air.eye);
     let layer = scene.models.fire[0];
     let m = scene.models.moving[layer as usize] as usize;
     let layer = layer.wrapping_add(scene.moving.get(m).map_or(0, |m| *m as i16 as u16));
     let (mut y, mut half) = (p[1], w * 0.5);
     let mut flip = false;
-    while y < p[1] + ty.height {
+    while y < p[1] + tall {
         let at = |a: f32, b: f32, u: f32, v: f32| Vertex::block([p[0] + right[0] * a, y + b, p[2] + right[2] * a], if flip { 16.0 - u } else { u }, v, layer, [255; 4]);
         draw.quad(Img::Blocks, Mode::Solid, [at(-half, 0.0, 0.0, 16.0), at(half, 0.0, 16.0, 16.0), at(half, w, 16.0, 0.0), at(-half, w, 0.0, 0.0)]);
         y += w * 0.45;

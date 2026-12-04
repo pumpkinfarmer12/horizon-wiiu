@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::io::Write;
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,6 +11,7 @@ use cafe_sys::coreinit::{debug, thread};
 use cafe_sys::vpad::Button;
 
 use crate::controls::{ACTIONS, BUTTONS, Binds};
+use crate::queue::{self, Sender};
 
 pub const FOLDER: &str = "/vol/external01/wiiu/horizon";
 
@@ -55,7 +55,7 @@ pub fn log(line: String) {
 
 /// Waits until what was said is on the card: before steps that could stop the console for good.
 pub fn flush() {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = queue::channel();
     if LOG.get().is_some_and(|log| log.send(Line::Written(tx)).is_ok()) {
         let _ = rx.recv_timeout(Duration::from_secs(1));
     }
@@ -127,7 +127,7 @@ pub fn start() {
     std::alloc::set_alloc_error_hook(|_| fatal(c"Horizon stopped: out of memory."));
     // Used, so the linker keeps it.
     std::hint::black_box(espresso_stubs as *const ());
-    let (tx, rx) = mpsc::channel::<Line>();
+    let (tx, rx) = queue::channel::<Line>();
     let _ = LOG.set(tx);
     let _ = thread("log").spawn(move || {
         place(Core::Workers, 24);

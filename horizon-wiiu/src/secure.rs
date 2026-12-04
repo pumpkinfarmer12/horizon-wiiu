@@ -4,12 +4,13 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
+use crate::queue;
 use crate::sys;
 
 /// What somebody answered.
@@ -101,10 +102,10 @@ pub fn ask(method: &str, url: &str, headers: &[(&str, &str)], body: &str) -> Res
     let at = (name, port).to_socket_addrs().map_err(|e| wrong(e.to_string()))?.find(|a| a.is_ipv4()).ok_or_else(|| wrong("no address".into()))?;
     let stream = Arc::new(TcpStream::connect_timeout(&at, Duration::from_secs(10)).map_err(|e| wrong(e.to_string()))?);
     // This system can't give up on a read by itself: somebody else has to hang up.
-    let (done, wait) = mpsc::channel::<()>();
+    let (done, wait) = queue::channel::<()>();
     let other = stream.clone();
     let _ = std::thread::Builder::new().name("patience".into()).stack_size(64 << 10).spawn(move || {
-        if wait.recv_timeout(Duration::from_secs(25)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        if wait.recv_timeout(Duration::from_secs(25)) == Err(queue::RecvTimeoutError::Timeout) {
             let _ = other.shutdown(Shutdown::Both);
         }
     });

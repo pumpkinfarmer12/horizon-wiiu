@@ -11,6 +11,7 @@
 mod account;
 mod ambience;
 mod advance;
+mod beasts;
 mod book;
 mod border;
 mod clicks;
@@ -22,21 +23,26 @@ mod fixtures;
 mod game;
 mod gfd;
 mod gfx;
+mod glint;
 mod hand;
 mod heap;
 mod hud;
 mod keyboard;
 mod locator;
+mod look;
 mod maps;
 mod math;
 mod menu;
 mod mesh;
 mod mesher;
+mod mobs;
 mod net;
 mod overlay;
 mod pack;
 mod particles;
+mod pictures;
 mod player;
+mod queue;
 mod screen;
 mod secure;
 mod skins;
@@ -50,13 +56,13 @@ mod terrain;
 mod text;
 mod texture;
 mod things;
+mod tooltip;
 mod ui;
 mod vehicle;
 mod veil;
 mod weather;
 mod world;
 
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -365,11 +371,13 @@ fn main() {
     let block_bits = pack.state_bits();
     // The pixels go to the GPU and then away; the rest stays.
     let pack::Pack {
-        models, blocks, entities: entity_types, registries, entity_image, items, uses, tabs, armour, effects, block_items, stats, particles, sources, source_of, images, moving: moves, biomes, dimensions, words, mut interface, pixels, ..
+        models, blocks, entities: entity_types, registries, entity_image, items, uses, tabs, animations, effects, attributes, block_items, stats, particles, sources, source_of, images, moving: moves, biomes, dimensions, words, mut interface, pixels, ..
     } = pack;
     drop(pixels);
     let mut sky_renderer = sky::SkyRenderer::new(&interface, images.iter().find(|i| i.name == "clouds"));
-    let images = Images {
+    let spare = pictures::room(&mut interface);
+    let shine = images.iter().find(|i| i.name == "glint_item").map(|i| i.pixels.clone()).unwrap_or_default();
+    let mut images = Images {
         atlas: texture::ImageTexture::new(interface.width, interface.height, &interface.pixels, false),
         entities: texture::ImageTexture::new(entity_image.0, entity_image.1, &entity_image.2, false),
         others: images
@@ -378,26 +386,32 @@ fn main() {
             .chain([(maps::NAME.into(), texture::ImageTexture::new(maps::IMAGE.0, maps::IMAGE.1, &vec![0; (maps::IMAGE.0 * maps::IMAGE.1 * 4) as usize], false))])
             .collect(),
     };
-    drop(entity_image);
+    let uses = Arc::new(uses);
+    if let (Some(a), Some(b)) = (images.own("glint_item"), images.own("glint_armor")) {
+        images.others.iter_mut().filter(|i| i.0.starts_with("glint_")).for_each(|i| i.1.soften());
+        glint::set([a, b], &shine);
+    }
+    drop(shine);
     let edges = ui::Vignette::new(&interface);
-    interface.pixels = Vec::new();
+    pictures::start(&mut interface, spare, uses.clone(), &models.wardrobe, (entity_image.0, entity_image.1, &entity_image.2));
+    drop(entity_image);
     let entity_types = Arc::new(entity_types);
     let player_type = entity_types.iter().position(|t| t.name == "player").unwrap_or(0);
-    let mut entity_renderer = entities::EntityRenderer::new(entity_types.clone(), armour);
+    let mut entity_renderer = entities::EntityRenderer::new(entity_types.clone(), mobs::Mobs::new(animations, &entity_types, &models));
     let mut particles = particles::Particles::new(particles, sources, source_of);
     let biome_looks = biomes.clone();
     let known = Arc::new(net::Known { block_bits, biomes, dimensions });
     let models = Arc::new(models);
     let words = Arc::new(words);
-    let entities: entities::Entities = Arc::new(Mutex::new(entities::Around { types: entity_types.clone(), registries: Arc::new(registries), words: words.clone(), ..Default::default() }));
+    let entities: entities::Entities = Arc::new(Mutex::new(entities::Around { types: entity_types.clone(), items: uses.clone(), registries: Arc::new(registries), words: words.clone(), ..Default::default() }));
     let mut fixtures = fixtures::Fixtures::default();
     let fetched_skins = skins::start();
     let light = blocks.physics.iter().map(|p| (p.emission, p.dampening)).collect();
     let kinds = models.looks.iter().map(|l| l.kind as u8).collect();
     let world = Arc::new(RwLock::new(world::World::new(kinds, light)));
-    let uses = Arc::new(uses);
     particles.few = config.particles;
-    let mut game = game::Game::new(words.clone(), uses.clone(), items, effects, tabs, config.clone());
+    tooltip::paintings(&models.pictures);
+    let mut game = game::Game::new(words.clone(), uses.clone(), items, effects, attributes, tabs, config.clone());
     game.types = entity_types.clone();
     (game.stats.types, game.stats.block_items, game.stats.names) = (entity_types.clone(), block_items, stats);
     let mut controls = Controls::default();
@@ -407,10 +421,10 @@ fn main() {
     sound.loud(config.volumes[0] * config.volumes[1], config.volumes[0]);
     let mut camera = Camera { eye: [0.0, 82.0, 48.0], yaw: 0.0, pitch: 0.0 };
     let eye = Arc::new(Mutex::new(camera.eye));
-    let (to_mesher, mesher_rx) = mpsc::channel();
-    let (mesher_tx, meshes) = mpsc::channel();
+    let (to_mesher, mesher_rx) = queue::channel();
+    let (mesher_tx, meshes) = queue::channel();
     // Each connection has a channel of its own: one that was given up on is heard no more.
-    let (_, mut net) = mpsc::channel();
+    let (_, mut net) = queue::channel();
     let view_distance = Arc::new(std::sync::atomic::AtomicI32::new(i32::from(config.view_distance)));
     mesher::start(mesher_rx, mesher_tx, eye.clone(), world.clone(), models.clone(), view_distance.clone());
     let join = |config: &sys::Config, server: &sys::Server| {
@@ -418,7 +432,7 @@ fn main() {
         let view = config.view_distance;
         view_distance.store(i32::from(view), std::sync::atomic::Ordering::Relaxed);
         let (name, known, entities, to_mesher) = (config.name.clone(), known.clone(), entities.clone(), to_mesher.clone());
-        let (net_tx, net) = mpsc::channel();
+        let (net_tx, net) = queue::channel();
         crate::sys::thread("net").spawn(move || net::run(host, port, name, view, known, entities, net_tx, to_mesher)).unwrap();
         net
     };
@@ -463,6 +477,8 @@ fn main() {
     let mut script = Script::default();
     let mut pad_state = Pad::default();
     let mut left = false;
+    // The top of the End's fountain, which the dragon comes down to.
+    let mut podium = None;
     let (mut silent, mut quit, mut quitting) = (false, false, false);
     let mut list_held = false;
     *text::BINDS.write().unwrap() = Some(config.binds);
@@ -625,10 +641,18 @@ fn main() {
                 net::FromNet::Teleport { id, pos, yaw, pitch, delta, relatives } => game.teleport(id, pos, yaw, pitch, delta, relatives),
             }
         }
-        while let Ok((slot, pixels)) = fetched_skins.try_recv() {
-            if let Some([x, y, ..]) = models.pictures.get(&format!("fetched{slot}")) {
-                images.entities.put(u32::from(*x), u32::from(*y), 64, &pixels);
-                skins::arrived(slot);
+        skins::now(begun.elapsed().as_secs() as u32);
+        while let Ok(new) = fetched_skins.try_recv() {
+            let at = match new.kind {
+                skins::Kind::Skin => models.wardrobe.skins.get(18 + usize::from(new.room)).copied(),
+                skins::Kind::Cape => models.pictures.get(&format!("cape{}", new.room)).map(|p| [p[0], p[1]]),
+            };
+            if let Some([x, y]) = at {
+                images.entities.put(u32::from(x), u32::from(y), 64, &new.pixels);
+                if new.kind == skins::Kind::Skin {
+                    pictures::skin(new.room, &new.pixels);
+                }
+                new.arrived();
             }
         }
         for _ in 0..MESHES_A_FRAME {
@@ -908,7 +932,13 @@ fn main() {
             let w = world.read().unwrap();
             if playing {
                 game.tick(&mut controls, &w, &blocks, &models, &entities, &entity_types, &mut particles);
-                entities::tick(&entities);
+                let eye = camera.eye;
+                let day = (skybox == Skybox::Overworld).then(|| sky::sun_angle(ticks as f32 % 24000.0) / 360.0);
+                pictures::tick(eye[0], eye[2], camera.yaw, day);
+                if age % 20 == 0 {
+                    podium = if skybox == Skybox::End { (40..120).rev().find(|y| w.state(0, *y, 0).is_some_and(|s| s != 0)).map(|y| y + 1) } else { None };
+                }
+                entities::tick(&entities, entities::Now { world: &w, blocks: &blocks, models: &models, rain: rain[0], thunder: thunder[0], nether: skybox == Skybox::Nether, time: 0, eye });
             }
             for v in [&mut rain, &mut thunder] {
                 v[0] += (v[1] - v[0]).clamp(-0.01, 0.01);
@@ -1035,7 +1065,8 @@ fn main() {
         let shake = if playing && !game.free_camera { game.hand.shake(t, config.view_bobbing, config.damage_tilt).mul(&veil.spin(t)) } else { Place::HERE };
         parts.done("sky");
         let my_uuid = game.me.1;
-        let my_skin = entities.lock().ok().and_then(|a| a.skin(my_uuid)).map_or_else(|| skins::default(my_uuid), skins::Skin::number);
+        let my_looks = entities.lock().ok().and_then(|a| a.skin(my_uuid));
+        let my_skin = my_looks.map_or_else(|| skins::default(my_uuid), skins::Skin::number);
         let mut canvas = ui::Canvas::new(&interface, &uses, begun.elapsed().as_secs_f32());
         // The GamePad's own, where it shows the inventory and nothing else.
         let mut pad_canvas = ui::Canvas::new(&interface, &uses, begun.elapsed().as_secs_f32());
@@ -1060,9 +1091,13 @@ fn main() {
                 air: &sky.air,
                 view_proj: &view_proj,
                 age: age as f32 + t,
+                partial: t,
                 open: &seen_open,
                 min_y,
                 me: game.entity_id,
+                aimed: game.entity_target,
+                outside: game.outside(),
+                podium,
                 rod: std::array::from_fn(|i| camera.eye[i] + forward[i] * 0.8 + right[i] * 0.45 - up[i] * 0.2),
                 paper: &paper,
             };
@@ -1085,14 +1120,14 @@ fn main() {
                 // Out of the hand's space, for the lamps.
                 let turn = Place(std::array::from_fn(|i| [right[i], up[i], -forward[i], 0.0]));
                 let space = game.hand.space(t, camera.degrees(), config.view_bobbing, config.damage_tilt);
-                let arm = |left: bool, place: &Place, draw: &mut draw::Draw| entity_renderer.arm(&models, &entity_types[player_type], my_skin, left, &space.mul(place), &turn, lit, draw);
+                let arm = |left: bool, place: &Place, draw: &mut draw::Draw| mobs::arm(&models, &entity_types[player_type], my_skin, left, &space.mul(place), &turn, lit, draw);
                 if let Some(map) = game.map_in(1) {
                     let (place, under) = game.hand.small_map(t, true);
                     arm(true, &under, &mut draw);
                     paper.held(map, &space.mul(&place), lit, &mut draw);
                 } else if let Some(id) = game.shown(1) {
                     let place = space.mul(&game.hand.item_off(t, game.use_pose(1)));
-                    things::item(&mut draw, &uses, &interface, &models, &moving_now, id, things::Where::OwnLeft, &place, &turn, lit);
+                    things::item(&mut draw, &uses, &models, &moving_now, id, things::Where::OwnLeft, &place, &turn, lit);
                 }
                 match game.shown(0) {
                     Some(_) if game.map_in(0).is_some() => {
@@ -1111,7 +1146,7 @@ fn main() {
                     }
                     Some(id) => {
                         let place = space.mul(&game.hand.item(t, game.use_pose(0)));
-                        things::item(&mut draw, &uses, &interface, &models, &moving_now, id, things::Where::Own, &place, &turn, lit);
+                        things::item(&mut draw, &uses, &models, &moving_now, id, things::Where::Own, &place, &turn, lit);
                     }
                     None => arm(false, &game.hand.arm(t), &mut draw),
                 }
@@ -1121,7 +1156,7 @@ fn main() {
                 draw.phase(Phase::Hand);
                 let turn = Place(std::array::from_fn(|i| [right[i], up[i], -forward[i], 0.0]));
                 let place = hand::activated((40 - left) as f32 + t, off);
-                things::item(&mut draw, &uses, &interface, &models, &moving_now, id, things::Where::Fixed, &place, &turn, [1.0; 3]);
+                things::item(&mut draw, &uses, &models, &moving_now, id, things::Where::Fixed, &place, &turn, [1.0; 3]);
             }
             if !game.free_camera && game.perspective == 0 {
                 let (burning, frozen) = entities.lock().map_or((false, 0.0), |a| a.suffers(game.entity_id));
@@ -1156,17 +1191,22 @@ fn main() {
             }
             game.draw(&mut canvas, on_pad.then_some(&mut pad_canvas), t, list_held, covered);
             if let Some(at) = game.screens.doll(if on_pad { game.screens.zoom() } else { 1.0 }).filter(|_| !covered && (on_pad || game.screens.is_open())) {
-                let slot = |_: usize| None;
                 // Held right and left, then feet, legs, chest, head; the slots run the other way.
-                let slot = |i: usize| game.screens.slot(i).map(|s| s.item | if screen::seen(s).glint { things::GLINT } else { 0 }).or(slot(i));
+                let slot = |i: usize| game.screens.slot(i).map(|s| look::of(s));
                 let worn = [slot(screen::HOTBAR + game.slot as usize), slot(screen::OFF_HAND), slot(8), slot(7), slot(6), slot(5), None, None];
-                let things = entities::Things { items: &uses, atlas: &interface, models: &models, moving: &moving_now, eye: [0.0; 3] };
-                entity_renderer.figure(&entity_types[player_type], my_skin, at, &worn, age as f32 + t, things, &mut draw);
+                let things = mobs::Things { items: &uses, models: &models, moving: &moving_now, eye: [0.0; 3] };
+                entity_renderer.figure(&entity_types[player_type], my_looks, my_uuid, at, &worn, age as f32 + t, things, &mut draw);
             }
         } else {
             panorama(&mut draw, &images, begun.elapsed().as_secs_f32());
         }
         drop(w);
+        for ([x, y], pixels) in entity_renderer.mobs.painted() {
+            images.entities.put(u32::from(x), u32::from(y), 64, &pixels);
+        }
+        for ([x, y], pixels) in pictures::new() {
+            images.atlas.put(x, y, 32, &pixels);
+        }
         game.maps.borrow_mut().upload(&images);
         draw.finish();
         // Menus and the keyboard are on both: the GamePad is where they are touched.

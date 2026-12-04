@@ -10,7 +10,9 @@ use cafe_sys::gx2::registers;
 use cafe_sys::gx2::shader::{self, AttribStream, Component, ComponentSelection, FetchShader};
 
 use crate::gfd;
-use crate::pack::{Glyph, Interface, Item};
+use crate::glint;
+use crate::pictures;
+use crate::pack::{Glyph, Interface, Item, Shape};
 use crate::texture::ImageTexture;
 
 pub const WIDTH: f32 = 426.0;
@@ -36,6 +38,15 @@ pub struct Stack {
     pub count: i32,
     pub worn: i32,
     pub glint: bool,
+    /// Its number with its look ([`crate::look::of`]).
+    pub look: i32,
+}
+
+impl Stack {
+    /// One like all of its kind.
+    pub fn plain(item: i32, count: i32) -> Stack {
+        Stack { item, count, worn: 0, glint: crate::pictures::shines(item), look: item }
+    }
 }
 
 /// A frame's interface.
@@ -291,18 +302,27 @@ impl<'a> Canvas<'a> {
         if s.item <= 0 || s.item as usize >= self.items.len() || s.count <= 0 {
             return;
         }
-        let per_row = self.image.width as usize / 32;
-        let (col, row) = (s.item as usize % per_row, s.item as usize / per_row);
-        let at = [col as f32 * 32.0, self.image.icons_y as f32 + row as f32 * 32.0, 32.0, 32.0];
-        self.piece(at, x, y, 16.0, 16.0, WHITE);
+        let [u, v, wide] = pictures::at(s.look);
+        self.piece([u, v, wide, wide], x, y, 16.0, 16.0, WHITE);
         if s.glint {
-            // The enchanted sheen, as a light that runs over it.
-            for n in 0..64 {
-                let (i, j) = ((n % 8) as f32, (n / 8) as f32);
-                let t = ((i + j) * 0.22 + self.now * 0.44).fract();
-                let a = (1.0 - (t * 2.0 - 1.0).abs() * 2.2).max(0.0);
-                if a > 0.0 {
-                    self.piece([at[0] + i * 4.0, at[1] + j * 4.0, 4.0, 4.0], x + i * 2.0, y + j * 2.0, 2.0, 2.0, [190, 120, 255, (a * 110.0) as u8]);
+            // The enchanted sheen, over each of its pixels.
+            let now = glint::now(self.now * 20.0);
+            // What the game adds: the light's colour times itself.
+            let color = |i: f32, j: f32| {
+                let l = glint::light(glint::at(glint::ITEM, now, i * 2.0, j * 2.0)) * glint::STRENGTH;
+                [235, 160, 255, (l * l * 255.0) as u8]
+            };
+            let rows = if let Shape::Flat(mask) = &self.items[s.item as usize].shape { *mask } else { [0x7FFE; 16] };
+            let [u, v] = self.image.sprites.get("white").map_or([0.0; 2], |s| [f32::from(s.at[0]) + 1.0, f32::from(s.at[1]) + 1.0]);
+            for (j, row) in rows.into_iter().enumerate() {
+                let mut i = 0;
+                while i < 16 {
+                    let long = (row >> i).trailing_ones().min(4).min(16 - i);
+                    if long > 0 {
+                        let (a, b, c) = (i as f32, (i + long) as f32, j as f32);
+                        self.four([u, v, 2.0, 2.0], [[x + a, y + c], [x + b, y + c], [x + b, y + c + 1.0], [x + a, y + c + 1.0]], [color(a, c), color(b, c), color(b, c + 1.0), color(a, c + 1.0)]);
+                    }
+                    i += long.max(1);
                 }
             }
         }

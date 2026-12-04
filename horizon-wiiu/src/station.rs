@@ -190,7 +190,7 @@ pub fn draw(m: &Menu, c: &mut Canvas, names: &Names, cuts: &Cuts, effects: &[Str
     let Some(station) = m.station() else { return };
     let list = buttons(m, names.uses, cuts);
     let (all, shown) = rows(m, names.uses, cuts);
-    let icon = |item: i32, count: i32| crate::ui::Stack { item, count, worn: 0, glint: false };
+    let icon = |item: i32, count: i32| crate::ui::Stack::plain(item, count);
     // How far down a list is, along its bar.
     let along = |long: f32| if all > shown { m.state_of.row.min(all - shown) as f32 / (all - shown) as f32 * long } else { 0.0 };
     let bar = |name: &str| format!("container/{name}/scroller{}", if all > shown { "" } else { "_disabled" });

@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use horizon_core::nbt::Tag;
 
 use crate::draw::{Draw, Img, Kept, Mode, Phase, Vertex};
-use crate::entities::{Scene, bare};
+use crate::entities::Scene;
 use crate::math::{Frustum, Place};
+use crate::mobs::{Paint, bare, sides, skin_at, still};
 use crate::pack::{Fixture, What};
 use crate::skins::Skin;
 use crate::text::{Words, rich};
@@ -267,8 +268,9 @@ impl Fixtures {
                     What::Head => {
                         // Steve's, slim, when it is nobody's.
                         let skin = if let Some(Says::Head(s)) = says { s.number() } else { 6 };
-                        if let Some(m) = scene.models.heads.get(skin as usize) {
-                            bare(scene.models, *m, &put(0), light, eye, draw);
+                        if let Some(body) = scene.models.bodies.get(scene.models.head as usize) {
+                            let w = &scene.models.wardrobe;
+                            still(body, &put(0), &Paint::lit(light).moved(skin_at(w, 0), skin_at(w, skin)), eye, draw);
                         }
                     }
                     What::Bell => {
@@ -331,24 +333,24 @@ fn lid(e: &Event, age: f32) -> f32 {
 
 /// ChestModel: the lid and the lock turn about the back.
 fn chest(model: u16, place: &Place, open: f32, light: [f32; 3], eye: Option<[f32; 3]>, scene: &Scene, draw: &mut Draw) {
-    let Some(parts) = scene.models.bodies.get(model as usize) else { return };
+    let Some(parts) = scene.models.bodies.get(model as usize).map(|b| &b.parts) else { return };
     let turn = -(1.0 - (1.0 - open).powi(3)) * core::f32::consts::FRAC_PI_2;
     for p in parts {
         // Both hang at the back's top; the bottom doesn't.
         let turn = if p.pose[1] > 0.0 { turn } else { 0.0 };
         let place = place.mul(&Place::pose([p.pose[0], p.pose[1], p.pose[2]], [p.pose[3] + turn, p.pose[4], p.pose[5]], [1.0; 3]));
-        crate::entities::sides(p, &place, &Place::HERE, light, eye, Img::Entities, Mode::Solid, draw);
+        sides(p, &place, &Place::HERE, &Paint::lit(light), eye, draw);
     }
 }
 
 /// A shulker box: its lid turns as it rises (ShulkerBoxModel).
 fn shulker(model: u16, place: &Place, open: f32, light: [f32; 3], eye: Option<[f32; 3]>, scene: &Scene, draw: &mut Draw) {
-    let Some(parts) = scene.models.bodies.get(model as usize) else { return };
+    let Some(parts) = scene.models.bodies.get(model as usize).map(|b| &b.parts) else { return };
     for (i, p) in parts.iter().enumerate() {
         // The root, the lid, the base.
         let up = if i == 1 { open } else { 0.0 };
         let place = place.mul(&Place::pose([p.pose[0], p.pose[1] - up * 8.0, p.pose[2]], [p.pose[3], p.pose[4] + (270.0 * up).to_radians(), p.pose[5]], [1.0; 3]));
-        crate::entities::sides(p, &place, &Place::HERE, light, eye, Img::Entities, Mode::Solid, draw);
+        sides(p, &place, &Place::HERE, &Paint::lit(light), eye, draw);
     }
 }
 

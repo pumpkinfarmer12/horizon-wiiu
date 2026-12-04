@@ -148,11 +148,18 @@ pub fn icon(definition: &Value, fallback: &[[f64; 6]], shapes: &Value, models: &
             let out = flat.get_or_insert_with(|| vec![0; CELL * CELL * 4]);
             for i in 0..8 {
                 let Some(t) = model.texture(&format!("#layer{i}")) else { break };
-                let Some(px) = textures.load(&t) else { continue };
                 let c = tint_at(i);
+                // Some are drawn finer.
+                let (px, w) = match textures.large(&t) {
+                    Some((px, w)) if w == CELL => (px, w),
+                    _ => match textures.load(&t) {
+                        Some(px) => (px.to_vec(), SIZE),
+                        None => continue,
+                    },
+                };
                 for (k, o) in out.chunks_exact_mut(4).enumerate() {
-                    let (x, y) = (k % CELL * SIZE / CELL, k / CELL * SIZE / CELL);
-                    let p = &px[(y * SIZE + x) * 4..][..4];
+                    let (x, y) = (k % CELL * w / CELL, k / CELL * w / CELL);
+                    let p = &px[(y * w + x) * 4..][..4];
                     if p[3] > 0 {
                         for j in 0..3 {
                             o[j] = (f64::from(p[j]) * c[j]) as u8;

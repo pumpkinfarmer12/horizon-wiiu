@@ -2,6 +2,7 @@
 //! creative one, and whatever the server opens. What a click does shows at once (`clicks.rs`); the
 //! server has the last word.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,7 +12,7 @@ use horizon_protocol::packets::play;
 use crate::clicks::{self, Clicks, Input, OUTSIDE};
 use crate::pack::{Item, Tab, TabKind};
 use crate::station::{self, Cuts, Pressed, Station};
-use crate::text::{Words, rich, roman};
+use crate::text::{Words, rich};
 use crate::ui::{self, Canvas, HEIGHT, INK, WHITE, WIDTH};
 
 pub type Slot = Option<Arc<Stack>>;
@@ -22,9 +23,17 @@ fn slot(stack: &Option<Stack>) -> Slot {
 
 /// What the canvas needs to know of a stack.
 pub fn seen(s: &Stack) -> ui::Stack {
-    let glint = matches!(s.component(component::ENCHANTMENTS), Some(Component::Enchantments(e)) if !e.is_empty())
-        || matches!(s.component(component::ENCHANTMENT_GLINT_OVERRIDE), Some(Component::Bool(true)));
-    ui::Stack { item: s.item, count: s.count, worn: s.damage(), glint }
+    ui::Stack { item: s.item, count: s.count, worn: s.damage(), glint: shines(s), look: crate::look::of(s) }
+}
+
+/// Whether it has the enchanted sheen.
+pub fn shines(s: &Stack) -> bool {
+    if let Some(Component::Bool(b)) = s.component(component::ENCHANTMENT_GLINT_OVERRIDE) {
+        return *b;
+    }
+    crate::pictures::shines(s.item)
+        || matches!(s.component(component::ENCHANTMENTS), Some(Component::Enchantments(e)) if !e.is_empty())
+        || s.component(component::LODESTONE_TRACKER).is_some()
 }
 
 /// What names and words screens need.
@@ -35,51 +44,10 @@ pub struct Names<'a> {
     /// The server's enchantments, in order.
     pub enchantments: &'a [String],
     pub effects: &'a [String],
+    pub attributes: &'a [String],
     /// The player's levels, and whether they don't matter.
     pub level: i32,
     pub creative: bool,
-}
-
-impl Names<'_> {
-    pub fn name(&self, s: &Stack) -> String {
-        match s.component(component::CUSTOM_NAME).or_else(|| s.component(component::ITEM_NAME)) {
-            Some(Component::Text(t)) => {
-                let italic = if s.component(component::CUSTOM_NAME).is_some() { "§o" } else { "" };
-                format!("{italic}{}", rich(t, self.words))
-            }
-            _ => {
-                let enchanted = matches!(s.component(component::ENCHANTMENTS), Some(Component::Enchantments(e)) if !e.is_empty());
-                // ItemStack.getRarity: enchantments make common things rare, and rare ones epic.
-                let color = match (self.uses.get(s.item as usize).map_or('f', |u| u.color), enchanted) {
-                    ('b', true) => 'd',
-                    (c, true) if c != 'd' => 'b',
-                    (c, _) => c,
-                };
-                format!("§{color}{}", self.items.get(s.item as usize).map_or("?", |n| n))
-            }
-        }
-    }
-
-    /// The box over an item.
-    fn lines(&self, s: &Stack) -> Vec<String> {
-        let mut out = vec![self.name(s)];
-        for c in [component::ENCHANTMENTS, component::STORED_ENCHANTMENTS] {
-            if let Some(Component::Enchantments(list)) = s.component(c) {
-                for (id, level) in list {
-                    let key = self.enchantments.get(*id as usize).map(|n| format!("enchantment.{}", n.replace(':', ".")));
-                    let name = key.and_then(|k| self.words.get(&k).cloned()).unwrap_or_else(|| "Enchantment".into());
-                    out.push(format!("§7{name} {}", roman(*level)));
-                }
-            }
-        }
-        if let Some(Component::Lore(lines)) = s.component(component::LORE) {
-            out.extend(lines.iter().map(|l| format!("§5§o{}", rich(l, self.words))));
-        }
-        if let Some(u) = self.uses.get(s.item as usize) {
-            out.extend(u.says.iter().cloned());
-        }
-        out
-    }
 }
 
 /// The player's own slots, as container 0 numbers them: result and crafting 0..5, armour 5..9,
@@ -260,6 +228,18 @@ struct Creative {
     search: String,
     /// The cursor: 0..45 the items, 45..54 the hotbar, 54 the slot that destroys.
     at: usize,
+    /// What the tab has, once it has been shown.
+    list: OnceCell<Vec<Stack>>,
+}
+
+impl Creative {
+    fn new(tab: usize) -> Creative {
+        Creative { tab, row: 0, search: String::new(), at: 0, list: OnceCell::new() }
+    }
+
+    fn list(&self) -> &[Stack] {
+        self.list.get().map_or(&[], Vec::as_slice)
+    }
 }
 
 pub struct Screens {
@@ -333,7 +313,8 @@ impl Screens {
                         *s = slot(&p.item);
                     }
                     if m.kind == Kind::Anvil && p.slot == 0 {
-                        m.state_of.name = slot(&p.item).map(|s| crate::ui::bare(&name_of(&s, &self.items, words))).unwrap_or_default();
+                        let names = Names { items: &self.names, uses: &self.items, words, enchantments: &[], effects: &[], attributes: &[], level: 0, creative: false };
+                        m.state_of.name = slot(&p.item).map(|s| names.plain_name(&s)).unwrap_or_default();
                     }
                 }
                 self.share(p.container == 0);
@@ -406,7 +387,7 @@ impl Screens {
     pub fn open_own(&mut self, creative: bool, held: usize) {
         (self.pointer, self.finger, self.last) = (None, None, None);
         if creative {
-            self.creative = Some(Creative { tab: self.last_tab, row: 0, search: String::new(), at: 0 });
+            self.creative = Some(Creative::new(self.last_tab));
         } else {
             self.showing_own = true;
             self.cursor = HOTBAR + held;
@@ -474,7 +455,7 @@ impl Screens {
     /// Moves a list by rows, where there is one that goes on; false if not.
     pub fn roll(&mut self, by: i32) -> bool {
         if let Some(c) = &mut self.creative {
-            let rows = creative_list(&self.tabs[c.tab], &c.search, &self.names).len().div_ceil(9);
+            let rows = c.list().len().div_ceil(9);
             let to = (c.row as i32 + by).clamp(0, rows.saturating_sub(5) as i32) as usize;
             return std::mem::replace(&mut c.row, to) != to;
         }
@@ -577,8 +558,7 @@ impl Screens {
             for (i, t) in self.tabs.iter().enumerate() {
                 let (tx, ty) = tab_place(t);
                 if (tx..tx + 26.0).contains(&x) && (ty..ty + 32.0).contains(&y) {
-                    (c.tab, c.row, c.at) = (i, 0, 0);
-                    c.search.clear();
+                    *c = Creative::new(i);
                     self.own_tab();
                     return None;
                 }
@@ -640,16 +620,14 @@ impl Screens {
     /// Another creative tab, to the left or right.
     pub fn turn_tab(&mut self, by: isize) {
         if let Some(c) = &mut self.creative {
-            c.tab = (c.tab as isize + by).rem_euclid(self.tabs.len() as isize) as usize;
-            (c.row, c.at) = (0, 0);
-            c.search.clear();
+            *c = Creative::new((c.tab as isize + by).rem_euclid(self.tabs.len() as isize) as usize);
             self.own_tab();
         } else if self.from_creative {
             // From the inventory's tab on to the next.
             let at = self.tabs.iter().position(|t| t.kind == TabKind::Inventory).unwrap_or(0);
             let tab = (at as isize + by).rem_euclid(self.tabs.len() as isize) as usize;
             (self.from_creative, self.showing_own) = (false, false);
-            self.creative = Some(Creative { tab, row: 0, search: String::new(), at: 0 });
+            self.creative = Some(Creative::new(tab));
         }
     }
 
@@ -670,7 +648,7 @@ impl Screens {
 
     pub fn search(&mut self, text: String) {
         if let Some(c) = &mut self.creative {
-            (c.search, c.row, c.at) = (text.to_lowercase(), 0, 0);
+            *c = Creative { search: text.to_lowercase(), ..Creative::new(c.tab) };
         }
     }
 
@@ -684,26 +662,25 @@ impl Screens {
                 return vec![set(-1, &self.carried.take())];
             }
             if c.at < 45 {
-                let list = creative_list(&self.tabs[c.tab], &c.search, &self.names);
-                let Some(&id) = list.get(c.row * 9 + c.at) else {
+                let Some(one) = c.list().get(c.row * 9 + c.at) else {
                     self.carried = None;
                     return Vec::new();
                 };
-                let id = i32::from(id);
-                let many = if click == Click::Half { 1 } else { most(id) };
+                let some = |count: i32| Some(Arc::new(Stack { count, ..one.clone() }));
+                let many = if click == Click::Half { 1 } else { most(one.item) };
                 if click == Click::Drop {
-                    return vec![set(-1, &Some(Arc::new(Stack::new(id, 1))))];
+                    return vec![set(-1, &some(1))];
                 }
                 if click == Click::Quick {
                     // Straight into the hotbar: an empty place, else nowhere.
                     let Some(to) = (HOTBAR..HOTBAR + 9).find(|i| self.own.slots[*i].is_none()) else { return Vec::new() };
-                    self.own.slots[to] = Some(Arc::new(Stack::new(id, many)));
+                    self.own.slots[to] = some(many);
                     return vec![set(to as i16, &self.own.slots[to])];
                 }
                 self.carried = match &self.carried {
-                    Some(s) if s.item == id => Some(Arc::new(Stack::new(id, (s.count + 1).min(most(id))))),
+                    Some(s) if s.item == one.item && s.added == one.added => some((s.count + 1).min(most(one.item))),
                     Some(_) => None,
-                    None => Some(Arc::new(Stack::new(id, many))),
+                    None => some(many),
                 };
                 return Vec::new();
             }
@@ -783,7 +760,7 @@ impl Screens {
             out.extend([("A", "Place"), ("Y", "Place One"), ("ZL", "Drop")]);
         } else {
             let there = match &self.creative {
-                Some(c) if c.at < 45 => c.row * 9 + c.at < creative_list(&self.tabs[c.tab], &c.search, &self.names).len(),
+                Some(c) if c.at < 45 => c.row * 9 + c.at < c.list().len(),
                 Some(c) => self.own.slots[HOTBAR + c.at - 45].is_some(),
                 None => self.menu().slots.get(self.cursor).is_some_and(|s| s.is_some()),
             };
@@ -934,7 +911,7 @@ impl Screens {
                 if let (station::Act::Trade(n), None) = (b.act, &self.carried)
                     && let Some(o) = m.state_of.offers.get(n)
                 {
-                    c.tooltip(&names.lines(&o.result), x + b.at[0] + 84.0, y + b.at[1] + 8.0);
+                    c.tooltip(&names.lines(&o.result, false), x + b.at[0] + 84.0, y + b.at[1] + 8.0);
                 }
                 if let station::Act::Power(e, _) = b.act {
                     let name = names.effects.get(e as usize).and_then(|n| names.words.get(&format!("effect.minecraft.{n}"))).cloned().unwrap_or_default();
@@ -958,7 +935,18 @@ impl Screens {
             c.item(seen(s), x, y);
         } else if let Some(s) = under {
             let (x, y) = self.pointer.unwrap_or((x + 8.0, y + 8.0));
-            c.tooltip(&names.lines(s), x, y);
+            // CreativeModeInventoryScreen.getTooltipFromContainerItem: which tabs have it, where that isn't
+            // plain to see.
+            let offered = self.creative.as_ref().is_some_and(|m| m.at < 45);
+            let mut lines = names.lines(s, offered);
+            let seen = self.creative.as_ref().is_some_and(|m| offered && self.tabs[m.tab].kind == TabKind::Items);
+            if !lines.is_empty() && !seen && (self.creative.is_some() || self.from_creative) {
+                let has = |t: &&Tab| t.kind == TabKind::Items && t.items.iter().any(|(id, more)| i32::from(*id) == s.item && crate::tooltip::made(*id, more).is_some_and(|o| o.added == s.added));
+                for (i, t) in self.tabs.iter().filter(has).enumerate() {
+                    lines.insert(1 + i, format!("§9{}", t.title));
+                }
+            }
+            c.tooltip(&lines, x, y);
         }
     }
 
@@ -1009,7 +997,7 @@ impl Screens {
                 let (tx, ty) = tab_place(t);
                 let name = format!("container/creative_inventory/tab_{}_{}_{}", if t.bottom { "bottom" } else { "top" }, if chosen { "selected" } else { "unselected" }, t.column + 1);
                 c.sprite(&name, x + tx, y + ty);
-                c.item(ui::Stack { item: i32::from(t.icon), count: 1, worn: 0, glint: false }, x + tx + 5.0, y + ty + if t.bottom { 7.0 } else { 9.0 });
+                c.item(ui::Stack::plain(i32::from(t.icon), 1), x + tx + 5.0, y + ty + if t.bottom { 7.0 } else { 9.0 });
             }
         };
         tabs(c, false);
@@ -1024,7 +1012,7 @@ impl Screens {
             c.text(&format!("{}{blink}", m.search), x + 82.0, y + 6.0, WHITE);
         }
         c.plain(&tab.title, x + 8.0, y + 6.0, INK);
-        let list = creative_list(tab, &m.search, names.items);
+        let list = m.list.get_or_init(|| creative_list(tab, &m.search, names));
         let rows = list.len().div_ceil(9).saturating_sub(5);
         let down = if rows > 0 { m.row as f32 / rows as f32 * 95.0 } else { 0.0 };
         c.sprite(if rows > 0 { "container/creative_inventory/scroller" } else { "container/creative_inventory/scroller_disabled" }, x + 175.0, y + 18.0 + down);
@@ -1036,13 +1024,7 @@ impl Screens {
             if here {
                 c.sprite("container/slot_highlight_back", x + sx - 4.0, y + sy - 4.0);
             }
-            let made;
-            let s = if i < 45 {
-                made = list.get(m.row * 9 + i).map(|id| Stack::new(i32::from(*id), 1));
-                made.as_ref()
-            } else {
-                self.own.slots[HOTBAR + i - 45].as_deref()
-            };
+            let s = if i < 45 { list.get(m.row * 9 + i) } else { self.own.slots[HOTBAR + i - 45].as_deref() };
             if let Some(s) = s {
                 c.item(seen(s), x + sx, y + sy);
             }
@@ -1071,17 +1053,11 @@ fn tab_place(t: &Tab) -> (f32, f32) {
     (x, if t.bottom { 132.0 } else { -28.0 })
 }
 
-fn creative_list(tab: &Tab, search: &str, names: &[String]) -> Vec<u16> {
+/// What a tab shows, and of that only what its box says something of.
+fn creative_list(tab: &Tab, search: &str, names: &Names) -> Vec<Stack> {
+    let all = tab.items.iter().filter_map(|(id, more)| crate::tooltip::made(*id, more));
     if search.is_empty() {
-        return tab.items.clone();
+        return all.collect();
     }
-    tab.items.iter().copied().filter(|i| names.get(*i as usize).is_some_and(|n| n.to_lowercase().contains(search))).collect()
-}
-
-/// What an item is called, with its own name's styles.
-fn name_of(s: &Stack, items: &[Item], words: &Words) -> String {
-    match s.component(component::CUSTOM_NAME) {
-        Some(Component::Text(t)) => rich(t, words),
-        _ => items.get(s.item as usize).and_then(|i| ["item", "block"].iter().find_map(|k| words.get(&format!("{k}.minecraft.{}", i.key)))).cloned().unwrap_or_default(),
-    }
+    all.filter(|s| names.uses.get(s.item as usize).is_some_and(|u| u.key.contains(search)) || names.lines(s, true).iter().any(|l| ui::bare(l).to_lowercase().contains(search))).collect()
 }

@@ -12,7 +12,7 @@ use crate::locator::{self, Waypoints};
 use crate::screen::{HOTBAR, Names, OFF_HAND, Screens, seen};
 use crate::sys::Config;
 use crate::text::{Words, rich, roman};
-use crate::ui::{Canvas, HEIGHT, WHITE, WIDTH};
+use crate::ui::{self, Canvas, HEIGHT, WHITE, WIDTH};
 
 /// `minecraft:mob_effect`'s numbers for those that change how things look or work.
 pub mod effect {
@@ -715,7 +715,7 @@ impl Overlay {
 
     /// The whole of it. `attack`: how ready the next blow is; `switched`: when the held item changed.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&self, c: &mut Canvas, names: &Names, screens: &Screens, effects: &[String], slot: usize, mode: i32, attack: f32, switched: &Instant, crosshair: bool, settings: &Config) {
+    pub fn draw(&self, c: &mut Canvas, names: &Names, screens: &Screens, effects: &[String], slot: usize, busy: [Option<i32>; 2], mode: i32, attack: f32, switched: &Instant, crosshair: bool, settings: &Config) {
         self.draw_around(c, effects);
         if crosshair && self.bed.is_none() {
             c.sprite("hud/crosshair", (WIDTH - 15.0) / 2.0, (HEIGHT - 15.0) / 2.0);
@@ -731,12 +731,14 @@ impl Overlay {
             c.sprite("hud/hotbar_selection", x - 1.0 + slot as f32 * 20.0, y - 1.0);
             for i in 0..9 {
                 if let Some(s) = screens.slot(HOTBAR + i) {
-                    c.item(seen(s), x + 3.0 + i as f32 * 20.0, y + 3.0);
+                    let s = seen(s);
+                    c.item(ui::Stack { look: busy[0].filter(|_| i == slot).unwrap_or(s.look), ..s }, x + 3.0 + i as f32 * 20.0, y + 3.0);
                 }
             }
             if let Some(s) = screens.slot(OFF_HAND) {
                 c.sprite("hud/hotbar_offhand_left", x - 29.0, y - 1.0);
-                c.item(seen(s), x - 26.0, y + 3.0);
+                let s = seen(s);
+                c.item(ui::Stack { look: busy[1].unwrap_or(s.look), ..s }, x - 26.0, y + 3.0);
             }
         }
         if matches!(mode, 0 | 2) {

@@ -152,6 +152,13 @@ impl Place {
     }
 }
 
+impl From<glam::Mat4> for Place {
+    fn from(m: glam::Mat4) -> Place {
+        let c = m.to_cols_array_2d();
+        Place(std::array::from_fn(|r| std::array::from_fn(|k| c[k][r])))
+    }
+}
+
 /// `Mth.getSeed`: a number for a block's place.
 pub fn place_seed(x: i32, y: i32, z: i32) -> i64 {
     let l = i64::from(x.wrapping_mul(3_129_871)) ^ i64::from(z).wrapping_mul(116_129_781) ^ i64::from(y);
@@ -163,7 +170,7 @@ pub fn place_seed(x: i32, y: i32, z: i32) -> i64 {
 pub struct Random(i64);
 
 impl Random {
-    pub fn new(seed: i64) -> Random {
+    pub const fn new(seed: i64) -> Random {
         Random((seed ^ 0x5_DEEC_E66D) & ((1 << 48) - 1))
     }
 

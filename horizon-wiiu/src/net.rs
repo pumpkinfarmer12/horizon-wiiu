@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +30,7 @@ use horizon_protocol::packets::{
 
 use crate::entities::{self, Entities};
 use crate::pack::{Biome, Dimension};
+use crate::queue::Sender;
 use crate::sys;
 use crate::talk::{self, Word};
 use crate::account;
@@ -239,6 +239,8 @@ struct Registries {
     /// minecraft:world_clock in registry order (SetTime's clocks are ids into it).
     clocks: Vec<String>,
     enchantments: Vec<String>,
+    /// What it says of those that aren't the game's own.
+    own_enchantments: Vec<Option<(Tag, i32)>>,
     dialogs: Dialogs,
     chat_types: Vec<(String, Option<Tag>)>,
     /// Other registries' names in the server's order: mobs' variants, paintings.
@@ -274,6 +276,8 @@ impl Registries {
             let ours = list.map(|n| r.list.iter().position(|o| n.strip_prefix("minecraft:") == Some(o)).unwrap_or(0) as u8).collect();
             around.orders.insert(r.name.clone(), ours);
         }
+        let list = |n| if n == "minecraft:enchantment" { self.enchantments.clone() } else { self.others.get(n).cloned().unwrap_or_default() };
+        crate::look::names(crate::look::REGISTRIES.map(list), self.own_enchantments.clone());
         around.paintings = self.others.get("minecraft:painting_variant").cloned().unwrap_or_default();
     }
 
@@ -339,11 +343,14 @@ fn read_registry(r: &mut Registries, p: &configuration::RegistryData) {
                 .collect();
         }
         "minecraft:worldgen/biome" => r.biomes = p.entries.iter().map(|e| e.id.clone()).collect(),
-        "minecraft:enchantment" => r.enchantments = p.entries.iter().map(|e| e.id.clone()).collect(),
+        "minecraft:enchantment" => {
+            r.enchantments = p.entries.iter().map(|e| e.id.clone()).collect();
+            r.own_enchantments = p.entries.iter().map(|e| e.data.as_ref().and_then(|d| Some((d.get("description")?.clone(), int(d, "max_level")?)))).collect();
+        }
         "minecraft:dialog" => r.dialogs.list = p.entries.iter().map(|e| (e.id.clone(), e.data.clone())).collect(),
         "minecraft:chat_type" => r.chat_types = p.entries.iter().map(|e| (e.id.clone(), e.data.clone())).collect(),
         "minecraft:world_clock" => r.clocks = p.entries.iter().map(|e| e.id.clone()).collect(),
-        n if n.ends_with("_variant") || matches!(n, "minecraft:damage_type" | "minecraft:jukebox_song") => {
+        n if n.ends_with("_variant") || matches!(n, "minecraft:damage_type" | "minecraft:jukebox_song" | "minecraft:trim_material" | "minecraft:trim_pattern" | "minecraft:banner_pattern" | "minecraft:instrument") => {
             r.others.insert(n.into(), p.entries.iter().map(|e| e.id.clone()).collect());
         }
         _ => {}
@@ -643,6 +650,7 @@ fn play(c: &mut Split, who: &(String, u128), known: &Known, entities: &Entities,
                         around.clear();
                     }
                     crate::mesh::NETHER.store(type_name.ends_with("the_nether"), std::sync::atomic::Ordering::Relaxed);
+                    crate::pictures::level(&spawn.dimension, spawn.last_death.as_ref().map(|p| (p.dimension.clone(), p.pos)));
                     let _ = status.send(FromNet::Level {
                         kind: type_name.clone(),
                         name: spawn.dimension.clone(),
@@ -704,14 +712,19 @@ fn play(c: &mut Split, who: &(String, u128), known: &Known, entities: &Entities,
             | cb::TAKE_ITEM_ENTITY
             | cb::REMOVE_ENTITIES
             | cb::SET_PASSENGERS
+            | cb::SET_ENTITY_LINK
+            | cb::UPDATE_ATTRIBUTES
             | cb::PLAYER_INFO_UPDATE => {
                 if let Ok(p) = play::Clientbound::decode(id, &body) {
                     // What is about the player too, or about the list of players, goes both ways.
-                    if matches!(&p, play::Clientbound::PlayerInfoUpdate(_) | play::Clientbound::SetPassengers(_) | play::Clientbound::Animate(_)) || matches!(&p, play::Clientbound::SetEntityData(d) if d.id == me)
+                    if matches!(&p, play::Clientbound::PlayerInfoUpdate(_) | play::Clientbound::UpdateAttributes(_) | play::Clientbound::SetPassengers(_) | play::Clientbound::Animate(_)) || matches!(&p, play::Clientbound::SetEntityData(d) if d.id == me)
                         || matches!(&p, play::Clientbound::DamageEvent(d) if d.id == me)
                         || matches!(&p, play::Clientbound::EntityEvent(d) if d.id == me)
                     {
-                        let _ = status.send(FromNet::Packet(Box::new(p.clone())));
+                        // (Read again rather than cloned: Cemu's recompiler gets that clone wrong.)
+                        if let Ok(p) = play::Clientbound::decode(id, &body) {
+                            let _ = status.send(FromNet::Packet(Box::new(p)));
+                        }
                     }
                     entities::track(entities, p);
                 }
@@ -771,7 +784,6 @@ fn play(c: &mut Split, who: &(String, u128), known: &Known, entities: &Entities,
             | cb::COOLDOWN
             | cb::STOP_SOUND
             | cb::PLAYER_LOOK_AT
-            | cb::SET_DEFAULT_SPAWN_POSITION
             | cb::SET_HEALTH
             | cb::MOVE_VEHICLE
             | cb::SET_EXPERIENCE
@@ -786,7 +798,6 @@ fn play(c: &mut Split, who: &(String, u128), known: &Known, entities: &Entities,
             | cb::DISGUISED_CHAT
             | cb::UPDATE_MOB_EFFECT
             | cb::REMOVE_MOB_EFFECT
-            | cb::UPDATE_ATTRIBUTES
             | cb::SET_ACTION_BAR_TEXT
             | cb::SET_TITLES_ANIMATION
             | cb::SET_TITLE_TEXT
@@ -839,6 +850,15 @@ fn play(c: &mut Split, who: &(String, u128), known: &Known, entities: &Entities,
                 }
                 None
             }
+            cb::SET_DEFAULT_SPAWN_POSITION => {
+                // LevelData.RespawnData: a level, a block, and which way to look there.
+                let mut r = horizon_protocol::buf::Reader::new(&body);
+                if let (Ok(level), Ok(p)) = (r.string(32767), r.i64()) {
+                    let at = [(p >> 38) as i32, (p << 52 >> 52) as i32, (p << 26 >> 38) as i32];
+                    crate::pictures::spawn(Some((level, at)));
+                }
+                None
+            }
             cb::SET_TIME => {
                 // The overworld's clock drives the day; the End has its own. A packet may carry only
                 // some clocks, so one without the overworld's changes nothing (the first clock is
@@ -847,10 +867,11 @@ fn play(c: &mut Split, who: &(String, u128), known: &Known, entities: &Entities,
                     true => c.clock == 0,
                     false => registries.clocks.get(c.clock as usize).is_some_and(|n| n == "minecraft:overworld"),
                 };
-                if let Ok(play::Clientbound::SetTime(p)) = play::Clientbound::decode(id, &body)
-                    && let Some(clock) = p.clocks.iter().find(wanted)
-                {
-                    let _ = status.send(FromNet::Time { ticks: clock.total_ticks, rate: clock.rate });
+                if let Ok(play::Clientbound::SetTime(p)) = play::Clientbound::decode(id, &body) {
+                    if let Some(clock) = p.clocks.iter().find(wanted) {
+                        let _ = status.send(FromNet::Time { ticks: clock.total_ticks, rate: clock.rate });
+                    }
+                    entities::track(entities, play::Clientbound::SetTime(p));
                 }
                 None
             }

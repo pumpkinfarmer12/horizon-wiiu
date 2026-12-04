@@ -289,7 +289,7 @@ impl Stats {
                 for (i, t) in self.things.iter().enumerate() {
                     let Some(y) = at(i + 1) else { continue };
                     c.sprite("container/slot", LEFT + 1.0, y + 1.0);
-                    c.item(Stack { item: t.item, count: 1, worn: 0, glint: false }, LEFT + 2.0, y + 2.0);
+                    c.item(Stack::plain(t.item, 1), LEFT + 2.0, y + 2.0);
                     let color = if i % 2 == 1 { WHITE } else { GREY };
                     for (n, v) in t.counts.iter().enumerate() {
                         right(c, &v.map_or_else(|| none.clone(), commas), column(n), y + 7.0, color);

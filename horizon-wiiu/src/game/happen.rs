@@ -5,7 +5,8 @@ use horizon_protocol::entity_data::ParticleData;
 use horizon_protocol::packets::play;
 
 use super::*;
-use crate::entities::Happened;
+use crate::entities::{Did, Happened};
+use horizon_mobs::MobEvent;
 use crate::math::Random;
 use crate::particles::gauss;
 
@@ -312,7 +313,7 @@ impl Game {
                 let item = e.worn[[0, 1, 5, 4, 3, 2][usize::from(e.event as u8 - 47)]];
                 let pitch = 0.8 + self.random.float() * 0.4;
                 self.cue_named("entity.item.break", Some(e.at), 0.8, pitch);
-                let item = item.map_or(0, |i| i & !things::GLINT);
+                let item = item.map_or(0, |i| crate::look::item(i));
                 for _ in 0..if item > 0 { 5 } else { 0 } {
                     let r = &mut particles.random;
                     let v = [(f64::from(r.float()) - 0.5) * 0.1, f64::from(r.float()) * 0.1 + 0.15, (f64::from(r.float()) - 0.5) * 0.1];
@@ -325,6 +326,51 @@ impl Game {
                 self.emitters.push(Emitter { id: e.id, kind, left: 3, size: e.size, at: e.at });
             }
             _ => {}
+        }
+    }
+
+    /// What mobs' own clients make of them.
+    fn did(&mut self, d: Did, world: &World, models: &Models, particles: &mut Particles) {
+        let name = self.types.get(d.kind as usize).map_or("", |t| t.name.as_str());
+        match d.what {
+            MobEvent::Sound(name, volume, pitch) => {
+                // Monsters' sounds and friendly ones have their own volumes.
+                let source = if self.types.get(d.kind as usize).is_some_and(|t| t.category == 2) { 5 } else { 6 };
+                self.cues.push(Cue { what: What::Named(name.into()), at: Some(d.at), volume, pitch, source });
+            }
+            MobEvent::Particle(kind, at, v) => {
+                let kind = particles.kind(kind);
+                particles.spawn(kind, at, v, None);
+            }
+            // Slime.tick: bits of it all round.
+            MobEvent::Landed(size) => {
+                let bit = match name {
+                    "slime" => "slime_ball",
+                    "sulfur_cube" => "sulfur",
+                    _ => "",
+                };
+                let item = self.uses.iter().position(|u| u.key == bit);
+                let flame = particles.kind("flame");
+                for _ in 0..size.clamp(1, 16) * 8 {
+                    let r = &mut particles.random;
+                    let (way, far) = (f64::from(r.float()) * core::f64::consts::TAU, (f64::from(r.float()) * 0.5 + 0.5) * f64::from(size) * 0.5);
+                    let at = [d.at[0] + way.sin() * far, d.at[1], d.at[2] + way.cos() * far];
+                    match item {
+                        Some(i) => particles.bit(at, [0.0; 3], i as i32),
+                        None => particles.spawn(flame, at, [0.0; 3], None),
+                    }
+                }
+            }
+            // Warden.clientDiggingParticles.
+            MobEvent::Digs => {
+                let c = d.at.map(|v| v.floor() as i32);
+                let Some(state) = world.state(c[0], c[1] - 1, c[2]).filter(|s| *s != 0) else { return };
+                for _ in 0..30 {
+                    let r = &mut particles.random;
+                    let at = [d.at[0] + f64::from(r.float()) * 1.4 - 0.7, d.at[1], d.at[2] + f64::from(r.float()) * 1.4 - 0.7];
+                    particles.underfoot(at, [0.0; 3], state, models);
+                }
+            }
         }
     }
 
@@ -357,10 +403,17 @@ impl Game {
     }
 
     /// A tick of what goes on for a while.
-    pub(super) fn go_on(&mut self, entities: &Entities, particles: &mut Particles) {
-        let mut list = Vec::new();
+    pub(super) fn go_on(&mut self, entities: &Entities, world: &World, models: &Models, particles: &mut Particles) {
+        let (mut list, mut did) = (Vec::new(), Vec::new());
         if let Ok(mut around) = entities.lock() {
             list = std::mem::take(&mut around.happened);
+            did = std::mem::take(&mut around.did);
+            for (at, plays) in self.dances.drain(..) {
+                around.music.retain(|p| *p != at);
+                if plays {
+                    around.music.push(at);
+                }
+            }
             for e in &mut self.emitters {
                 if let Some(there) = around.map.get(&e.id) {
                     e.at = there.at();
@@ -369,6 +422,9 @@ impl Game {
         }
         for e in list {
             self.happened(e, particles);
+        }
+        for d in did {
+            self.did(d, world, models, particles);
         }
         self.emitters.retain_mut(|e| {
             for _ in 0..16 {
@@ -462,9 +518,13 @@ impl Game {
                     let title = self.words.get(&format!("jukebox_song.minecraft.{song}")).cloned().unwrap_or_else(|| song.clone());
                     self.overlay.say_song(format!("Now Playing: {title}"));
                     self.discs.push((p.pos, Some(format!("music_disc.{song}"))));
+                    self.dances.push((p.pos, true));
                 }
             }
-            1011 => self.discs.push((p.pos, None)),
+            1011 => {
+                self.discs.push((p.pos, None));
+                self.dances.push((p.pos, false));
+            }
             1500 => {
                 let kind = particles.kind("composter");
                 for _ in 0..10 {

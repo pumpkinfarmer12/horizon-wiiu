@@ -14,6 +14,7 @@ New:
 - `crates/horizon-atomic`: 64-bit atomics for a processor that has none
 - `crates/horizon-atomic/src/local.rs`: thread-local variables for a system with room for 16
 - `crates/horizon-cafe`: the system's random numbers for `getrandom`, and what its standard library leaves open
+- `crates/horizon-mobs`: how mobs move, taken from `horizon-client/src/mobs/` with only what a client of a server needs
 - `crates/horizon-protocol/src/crypto/tables.rs`: AES/CFB8 with tables, for processors without AES instructions
 
 In every file that has some, `thread_local!` became `horizon_atomic::thread_local!`. Other changes, mostly to use `horizon-atomic` and to leave out what the console lacks:

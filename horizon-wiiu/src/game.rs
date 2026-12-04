@@ -31,7 +31,7 @@ use crate::overlay::{Overlay, attribute, effect};
 use crate::pack::{Blocks, EntityType, Fluid, Item, Models, Odd, Tab};
 use crate::particles::Particles;
 use crate::player::{self, Hit, Input, Player};
-use crate::screen::{Click, HOTBAR, Names, OFF_HAND, Screens, seen};
+use crate::screen::{Click, HOTBAR, Names, OFF_HAND, Screens};
 use crate::sound::{Cue, What};
 use crate::sys::{Config, GamePad};
 use crate::ui::{Canvas, HEIGHT, WHITE, WIDTH};
@@ -57,7 +57,7 @@ pub struct Game {
     pub player: Option<Player>,
     outbox: Option<Outbox>,
     /// Says what the player says.
-    talk: Option<std::sync::mpsc::Sender<Word>>,
+    talk: Option<crate::queue::Sender<Word>>,
     /// Who the player is to the server.
     pub me: (String, u128),
     pub entity_id: i32,
@@ -156,12 +156,13 @@ pub struct Game {
     /// Items' and effects' names, and the server's enchantments.
     pub items: Vec<String>,
     pub effects: Vec<String>,
+    attributes: Vec<String>,
     pub enchantments: Vec<String>,
     slot_changed: Instant,
     /// English text by translation key.
     pub words: Arc<HashMap<String, String>>,
     /// The entity the crosshair is on, nearer than any block.
-    entity_target: Option<i32>,
+    pub entity_target: Option<i32>,
     /// Kinds of damage and records by the server's numbers.
     pub damages: Vec<String>,
     pub songs: Vec<String>,
@@ -177,6 +178,8 @@ pub struct Game {
     pub activated: Option<(i32, i32, [f32; 2])>,
     /// Records put on and taken off, and sounds the server wants to end.
     pub discs: Vec<([i32; 3], Option<String>)>,
+    /// Jukeboxes that started or stopped, for parrots.
+    dances: Vec<([i32; 3], bool)>,
     pub quiets: Vec<(Option<u8>, Option<String>)>,
 }
 
@@ -195,7 +198,7 @@ mod action {
 }
 
 impl Game {
-    pub fn new(words: Arc<HashMap<String, String>>, uses: Arc<Vec<Item>>, items: Vec<String>, effects: Vec<String>, tabs: Vec<Tab>, settings: Config) -> Game {
+    pub fn new(words: Arc<HashMap<String, String>>, uses: Arc<Vec<Item>>, items: Vec<String>, effects: Vec<String>, attributes: Vec<String>, tabs: Vec<Tab>, settings: Config) -> Game {
         Game {
             player: None,
             outbox: None,
@@ -267,6 +270,7 @@ impl Game {
             efficiency: 0.0,
             items,
             effects,
+            attributes,
             enchantments: Vec::new(),
             damages: Vec::new(),
             songs: Vec::new(),
@@ -277,6 +281,7 @@ impl Game {
             twinkles: Vec::new(),
             activated: None,
             discs: Vec::new(),
+            dances: Vec::new(),
             quiets: Vec::new(),
             slot_changed: Instant::now(),
             words,
@@ -299,7 +304,7 @@ impl Game {
         self.outbox.take()
     }
 
-    pub fn joined(&mut self, outbox: Outbox, talk: std::sync::mpsc::Sender<Word>, me: (String, u128), entity_id: i32, game_mode: i32) {
+    pub fn joined(&mut self, outbox: Outbox, talk: crate::queue::Sender<Word>, me: (String, u128), entity_id: i32, game_mode: i32) {
         (self.outbox, self.talk, self.me) = (Some(outbox), Some(talk), me);
         self.loaded_sent = false;
         self.entity_id = entity_id;
@@ -406,7 +411,7 @@ impl Game {
         self.now += 1;
         let now = self.now;
         self.cooldowns.retain(|_, (_, to)| *to > now);
-        self.go_on(entities, particles);
+        self.go_on(entities, world, models, particles);
         particles.tick(world, blocks);
         self.overlay.jump = self.vehicle.as_ref().filter(|v| v.kind == vehicle::Kind::Mount).map(|v| v.charge);
         if c.prev_slot || c.next_slot {
@@ -519,17 +524,15 @@ impl Game {
         if let Ok(mut around) = entities.lock() {
             self.fishing = around.bobber_of(self.entity_id);
             player.pushed = around.rocket_on(self.entity_id);
-            let me = types.iter().find(|t| t.category == 3);
-            let seat = self.riding.and_then(|id| Some((id, around.map.get(&id)?.stands(), around.map.get(&id)?.saddled(), types.get(around.map.get(&id)?.kind as usize)?, me?)));
-            if let Some((id, (at, yaw), saddled, ty, me)) = seat {
-                let height = entities::seat_height(ty, me);
+            let seat = self.riding.and_then(|id| Some((id, around.map.get(&id)?.stands(), around.map.get(&id)?.saddled(), types.get(around.map.get(&id)?.kind as usize)?)));
+            if let Some((id, (at, yaw), saddled, ty)) = seat {
                 let kind = match ty.name.as_str() {
                     n if n.ends_with("_boat") || n.ends_with("_raft") => Some(vehicle::Kind::Boat),
                     "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "camel" if saddled => Some(vehicle::Kind::Mount),
                     _ => None,
                 };
                 if self.vehicle.as_ref().is_none_or(|v| v.id != id) {
-                    self.vehicle = kind.map(|k| Vehicle::new(id, k, at, yaw, ty.width, ty.height, height));
+                    self.vehicle = kind.map(|k| Vehicle::new(id, k, at, yaw, ty.width, ty.height));
                 }
                 match &mut self.vehicle {
                     Some(v) => {
@@ -545,15 +548,14 @@ impl Game {
                             self.yaw += (yaw - player.yaw).to_radians();
                             player.yaw = yaw;
                         }
+                        let paddles = if v.kind == vehicle::Kind::Boat { v.paddles } else { [false; 2] };
                         if let Some(e) = around.map.get_mut(&id) {
-                            e.steer(v.body.previous, v.body.pos, v.body.yaw);
+                            e.steer(v.body.previous, v.body.pos, v.body.yaw, paddles);
                         }
-                        let p = v.body.previous;
-                        sits = Some((v.rider(), [p[0], p[1] + v.seat, p[2]]));
+                        sits = around.seat(self.entity_id, Some((v.body.pos, v.body.yaw))).map(|at| (at, player.pos));
                     }
                     None => {
-                        let p = around.map[&id].at();
-                        sits = Some(([p[0], p[1] + height, p[2]], player.pos));
+                        sits = around.seat(self.entity_id, None).map(|at| (at, player.pos));
                     }
                 }
             } else if let Some(v) = self.vehicle.take()
@@ -705,12 +707,27 @@ impl Game {
             && let Some(p) = &self.player
             && let Some(kind) = types.iter().position(|t| t.category == 3)
         {
-            let shown = |i: usize| self.screens.slot(i).map(|s| s.item | if seen(s).glint { crate::things::GLINT } else { 0 });
+            let shown = |i: usize| self.screens.slot(i).map(|s| crate::look::of(s));
             let worn = [shown(HOTBAR + self.slot as usize), shown(OFF_HAND), shown(8), shown(7), shown(6), shown(5), None, None];
             let pose = if self.overlay.bed.is_some() { 2 } else if p.gliding { 1 } else if p.swimming || p.height < 1.0 { 3 } else if p.sneaking { 5 } else { 0 };
-            around.own(self.entity_id, kind as i32, self.me.1, p.previous, p.pos, [p.yaw, p.pitch], p.sneaking, pose, self.overlay.bed, worn);
+            around.own(entities::Own {
+                id: self.entity_id,
+                kind: kind as i32,
+                uuid: self.me.1,
+                from: p.previous,
+                to: p.pos,
+                yaw: p.yaw,
+                pitch: p.pitch,
+                sneaking: p.sneaking,
+                on_ground: p.on_ground,
+                pose,
+                bed: self.overlay.bed,
+                worn,
+                using: self.using.map(|_| self.using_hand),
+                seat: self.riding,
+            });
             if self.hand.struck_now() {
-                around.struck(self.entity_id);
+                around.struck(self.entity_id, false);
             }
             // ClientPacketListener.handleTakeItemEntity.
             for t in around.taken.iter_mut().filter(|t| !t.heard) {
@@ -1041,32 +1058,13 @@ impl Game {
     /// What a hand shows: its item, or how that looks in use.
     pub fn shown(&self, hand: i32) -> Option<i32> {
         let id = if hand == 0 { self.hand.shown } else { self.hand.shown_off }?;
-        let shown = self.shown_plain(hand, id);
         let slot = if hand == 0 { HOTBAR + self.slot as usize } else { OFF_HAND };
-        let shines = self.screens.slot(slot).is_some_and(|s| s.item == id && crate::screen::seen(s).glint);
-        Some(shown | if shines { things::GLINT } else { 0 })
-    }
-
-    fn shown_plain(&self, hand: i32, id: i32) -> i32 {
-        let Some(key) = self.uses.get(id as usize).map(|u| u.key.as_str()) else { return id };
-        let slot = if hand == 0 { HOTBAR + self.slot as usize } else { OFF_HAND };
-        let name = if self.using.is_some() && hand == self.using_hand {
-            let t = self.use_ticks as f32;
-            match key {
-                "bow" => ["bow_pulling_0", "bow_pulling_1", "bow_pulling_2"][usize::from(t > 13.0) + usize::from(t >= 18.0)],
-                "crossbow" => ["crossbow_pulling_0", "crossbow_pulling_1", "crossbow_pulling_2"][usize::from(t > 14.5) + usize::from(t >= 25.0)],
-                "shield" => "shield_blocking",
-                "trident" => "trident_throwing",
-                _ => return id,
-            }
-        } else if key == "crossbow" && self.screens.slot(slot).is_some_and(|s| matches!(s.component(component::CHARGED_PROJECTILES), Some(Component::Stacks(p)) if !p.is_empty())) {
-            "crossbow_arrow"
-        } else if key == "fishing_rod" && self.fishing {
-            "fishing_rod_cast"
-        } else {
-            return id;
-        };
-        self.uses.iter().rposition(|i| i.key == name).map_or(id, |i| i as i32)
+        let looks = self.screens.slot(slot).filter(|s| s.item == id).map_or(id, |s| crate::look::of(s));
+        if self.fishing && self.uses.get(id as usize).is_some_and(|u| u.key == "fishing_rod") {
+            return self.uses.iter().rposition(|i| i.key == "fishing_rod_cast").map(|i| i as i32 | looks & things::GLINT);
+        }
+        let ticks = if self.using.is_some() && hand == self.using_hand { self.use_ticks.max(1) as f32 } else { 0.0 };
+        Some(crate::mobs::in_use(&self.uses, looks, ticks))
     }
 
     /// How wide the view is now, against the setting.
@@ -1636,7 +1634,7 @@ impl Game {
     }
 
     pub fn names(&self) -> Names<'_> {
-        Names { items: &self.items, uses: &self.uses, words: &self.words, enchantments: &self.enchantments, effects: &self.effects, level: self.overlay.level(), creative: self.game_mode == CREATIVE }
+        Names { items: &self.items, uses: &self.uses, words: &self.words, enchantments: &self.enchantments, effects: &self.effects, attributes: &self.attributes, level: self.overlay.level(), creative: self.game_mode == CREATIVE }
     }
 
     /// The HUD and any open screen. `t`: how far into the tick; `list`: show the players; `pad`: what
@@ -1652,7 +1650,9 @@ impl Game {
         let speed = self.held_item().map_or(4.0, |i| i.attack_speed);
         let crosshair = !self.free_camera && !over && !covered && self.game_mode != SPECTATOR && self.perspective == 0;
         let ready = if self.settings.attack_indicator { self.hand.ready(speed, t) } else { 1.0 };
-        self.overlay.draw(c, &names, &self.screens, &self.effects, self.slot as usize, self.game_mode, ready, &self.slot_changed, crosshair, &self.settings);
+        // A drawn bow and the like look it in the hotbar too.
+        let busy = [0, 1].map(|hand| self.shown(hand).filter(|id| self.uses.get(crate::look::item(*id) as usize).is_some_and(|u| ["bow_", "crossbow_", "fishing_rod_"].iter().any(|k| u.key.starts_with(k)))));
+        self.overlay.draw(c, &names, &self.screens, &self.effects, self.slot as usize, busy, self.game_mode, ready, &self.slot_changed, crosshair, &self.settings);
         if let Some(pad) = pad {
             pad.waits.clone_from(&c.waits);
             pad.shade(0.0, 0.0, WIDTH, HEIGHT, [38, 38, 42, 255], [18, 18, 22, 255]);

@@ -12,7 +12,6 @@ use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use cafe_sys::sndcore2 as ax;
@@ -20,6 +19,7 @@ use cafe_sys::sndcore2::device::DeviceType;
 use cafe_sys::sndcore2::voice::{self, DeviceMixData, Format, Loop, Offsets, Priority, SrcType, State, VeData, Voice};
 
 use crate::math::Random;
+use crate::queue::{self, Receiver, RecvTimeoutError, Sender};
 
 /// Which sound.
 #[derive(Clone, Debug)]
@@ -162,7 +162,7 @@ impl Sound {
             return Sound(None);
         }
         mixer_on();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = queue::channel();
         let ok = crate::sys::thread("sound").spawn(move || Engine::open(&path).map(|e| e.run(&rx)));
         Sound(ok.is_ok().then_some(tx))
     }
@@ -221,7 +221,7 @@ impl Sound {
 
     /// Has the sound thread let go of the mixer, and ends that.
     fn still(&self, word: impl FnOnce(Sender<()>) -> Say) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = queue::channel();
         self.say(word(tx));
         match rx.recv_timeout(Duration::from_secs(1)) {
             // Still in the middle of something with it: taking it away then would be worse.
@@ -340,16 +340,16 @@ impl Engine {
             tune: Tune::menu(),
             hum: String::new(),
             next_song: Some(Instant::now() + Duration::from_secs(1)),
-            songs: mpsc::channel(),
+            songs: queue::channel(),
             jobs: None,
-            done: mpsc::channel(),
+            done: queue::channel(),
             waiting: HashMap::new(),
             gone: Vec::new(),
             rate: 48000.0,
             checked: false,
             had_song: false,
             discs: HashMap::new(),
-            records: mpsc::channel(),
+            records: queue::channel(),
         })
     }
 
@@ -357,7 +357,7 @@ impl Engine {
         // Before the drawing, which is on the same core: it is little work, every now and then.
         crate::sys::place(crate::sys::Core::Draw, 15);
         self.rate = unsafe { ax::get_input_samples_per_sec() } as f32;
-        let (tx, jobs) = mpsc::channel::<Job>();
+        let (tx, jobs) = queue::channel::<Job>();
         let (out, path) = (self.done.0.clone(), self.path.clone());
         let _ = crate::sys::thread("decoder").spawn(move || {
             crate::sys::place(crate::sys::Core::Workers, 19);
@@ -467,7 +467,9 @@ impl Engine {
                     crate::sys::place(crate::sys::Core::Workers, 24);
                     let _work = crate::sys::work();
                     if let Some(bytes) = File::open(&path).ok().and_then(|mut f| read(&mut f, place)) {
-                        stream(bytes, |pcm| drop(tx.send((Record { at, name, loud }, pcm))));
+                        stream(bytes, |pcm| {
+                            let _ = tx.send((Record { at, name, loud }, pcm));
+                        });
                     }
                 });
             }
