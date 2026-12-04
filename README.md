@@ -2,7 +2,8 @@
 
 Play Minecraft: Java Edition 26.3 on your Wii U. Join Java servers on the TV or the GamePad.
 
-No single player yet. Servers in online mode need a [Microsoft sign-in](docs/configuration.md#microsoft-sign-in).
+**Microsoft sign-in does not work right now**, so you can only join servers with `online-mode=false`. There is no
+single player yet.
 
 ## You need
 

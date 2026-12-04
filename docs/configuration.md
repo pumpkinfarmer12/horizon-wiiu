@@ -35,6 +35,8 @@ that; git ignores `.env`. None is required.
 
 ## Microsoft sign-in
 
+**This does not work right now.** It needs an app ID that Mojang has approved, and there is none yet.
+
 Servers in online mode want a signed-in account, and Microsoft and Mojang want to know which app asks. So you register
 an app of your own in Azure and ask Mojang to approve it: [MICROSOFT SIGN-IN.txt](../package/MICROSOFT%20SIGN-IN.txt)
 has every step. The app ID isn't a secret, and there is no client secret. But it stands for whoever registered it:
