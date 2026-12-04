@@ -22,8 +22,8 @@ serial number, but treat it like a password.
 
 ## When building: environment variables
 
-`build.sh` and `dev.sh` take these from the environment, or else from `.env`. Copy [`.env.example`](../.env.example) to `.env` for
-that; git ignores `.env`. None is required.
+`build.sh` and `dev.sh` take these from the environment, or else from `.env`. Make that file yourself, with one `NAME=value` a line and no quotes. Git ignores it.
+None is required.
 
 | Name | Meaning | Without it |
 | --- | --- | --- |

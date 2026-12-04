@@ -13,8 +13,8 @@ To start over, delete `.tools/` and `packs/`.
 
 ## Game data
 
-Your Minecraft has to be there, with 26.3 played once from the official launcher. Is it in an unusual place? Copy
-[`.env.example`](../.env.example) to `.env` and set `HORIZON_MINECRAFT_DIR`.
+Your Minecraft has to be there, with 26.3 played once from the official launcher. Is it in an unusual
+place? Put `HORIZON_MINECRAFT_DIR=/path/to/minecraft` into a file named `.env`.
 
 The script also downloads Minecraft's `server.jar` from Mojang, for some facts about blocks and items. The
 [Minecraft EULA](https://www.minecraft.net/eula) covers it. Java comes with the launcher.

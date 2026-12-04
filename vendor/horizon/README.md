@@ -4,7 +4,8 @@ These crates are from [Horizon](https://playhorizon.dev), Minecraft: Java Editio
 Ludovic Marie and the Horizon contributors, under the MIT license in [LICENSE](LICENSE). They were taken from
 <https://github.com/shopifygav222/horizon-pocket-edition-ios>, a port of Horizon to iOS, at commit
 `602de37c215ea2c0d20cd8e5c0ca0a84f65d89f4`. Only what the app and the pack tool need is here, and `Cargo.toml` is cut
-down to it. `crates/horizon-prepare`, the Java files it compiles (`mods/`) and `research-lock.json` are unchanged. Horizon isn't responsible for this copy: report problems with it to this repository.
+down to it. `crates/horizon-prepare`, the Java files it compiles (`mods/`) and `research-lock.json` are unchanged. The crates' examples and
+test programs are left out. Horizon isn't responsible for this copy: report problems with it to this repository.
 
 ## Changes for the Wii U
 

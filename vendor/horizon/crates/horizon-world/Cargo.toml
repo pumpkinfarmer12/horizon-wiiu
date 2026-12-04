@@ -28,18 +28,5 @@ rustix = { version = "1", features = ["fs"] }
 cap-std = "3"
 cap-fs-ext = "3"
 
-[[bin]]
-name = "horizon-world"
-path = "src/main.rs"
-
-[[bin]]
-name = "horizon-worldgen-parity"
-path = "src/bin/worldgen_parity.rs"
-
-# Its own name, not `probe`: Cargo copies every crate's examples into one target/<profile>/examples.
-[[example]]
-name = "world_probe"
-path = "examples/probe/main.rs"
-
 [lints]
 workspace = true

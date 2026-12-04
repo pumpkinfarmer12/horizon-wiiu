@@ -2,6 +2,7 @@
 /packs/
 /sdcard/
 /release/
+/package/*.png
 *.pack
 .local/
 *.jar
@@ -12,7 +13,6 @@
 # Secrets and personal settings
 .env
 .env.*
-!.env.example
 *.pem
 *.key
 *.p12

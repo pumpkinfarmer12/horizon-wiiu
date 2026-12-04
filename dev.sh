@@ -1,6 +1,6 @@
 #!/bin/sh
 # The steps of build.sh one by one, and what helps with working on the app (docs/development.md).
-# Settings come from the environment or from .env (see .env.example).
+# Settings come from the environment or from .env (docs/configuration.md).
 #   dev.sh setup            fetch the tools for building into .tools/
 #   dev.sh packs            make blocks.pack and sounds.pack from your own Minecraft
 #   dev.sh build [demo]     build the app and its RPX

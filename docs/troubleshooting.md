@@ -5,7 +5,7 @@
 | What you see | What it is |
 | --- | --- |
 | `Rust isn't installed` | Get it from [rustup.rs](https://rustup.rs). A Rust from a package manager isn't enough |
-| `couldn't read it. Minecraft …` | Play 26.3 once from the official launcher. If it is in an unusual place, set `HORIZON_MINECRAFT_DIR` in `.env` ([example](../.env.example)) |
+| `couldn't read it. Minecraft …` | Play 26.3 once from the official launcher. If it is in an unusual place, set `HORIZON_MINECRAFT_DIR` ([how](configuration.md#when-building-environment-variables)) |
 | `couldn't fetch …` | Check the connection and run `./build.sh` again. It goes on where it stopped |
 | `linker 'cc' not found` | Install a C compiler: `xcode-select --install` on a Mac, `build-essential` on Ubuntu |
 | `too many atomics: make espresso_stubs larger` | The app has grown: raise the size of `espresso_stubs` in `horizon-wiiu/src/sys.rs` |

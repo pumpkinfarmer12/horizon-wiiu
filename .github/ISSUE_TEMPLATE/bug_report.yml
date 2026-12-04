@@ -4,7 +4,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        This is public. Please leave out server addresses, player names and anything of `account.dat` or `config.txt`. Report security problems privately (Security, Report a vulnerability).
+        This is public. Please leave out server addresses, player names and anything of `account.dat` or `config.txt`.
   - type: textarea
     id: what
     attributes:

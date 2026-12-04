@@ -163,15 +163,17 @@ mod tests {
         NUMBER.set(8);
         assert_eq!((WORDS.take(), WORDS.take(), NUMBER.replace(9)), (vec![7, 1], vec![], 8));
         std::thread::scope(|s| {
-            for n in 0..8 {
+            let threads = [0, 1, 2, 3, 4, 5, 6, 7].map(|n| {
                 s.spawn(move || {
                     assert_eq!(NUMBER.get(), 7);
                     NUMBER.set(n);
                     COUNTED.set(Some(Counted(n)));
                     // Nested, and itself again.
                     COUNTED.with_borrow(|c| NUMBER.with(|m| NUMBER.with(|k| assert_eq!((c.as_ref().unwrap().0, m.get(), k.get()), (n, n, n)))));
-                });
-            }
+                })
+            });
+            // The end of the scope alone doesn't wait for values to be dropped.
+            threads.into_iter().for_each(|t| t.join().unwrap());
         });
         assert_eq!((NUMBER.get(), DROPPED.load(Ordering::Relaxed)), (9, 8));
     }

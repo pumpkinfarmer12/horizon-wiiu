@@ -30,15 +30,6 @@ socket2 = { version = "0.5", features = ["all"] }
 [target.'cfg(windows)'.dependencies]
 ipconfig = "0.3.4"
 
-# Its own name, not `probe`: Cargo copies every crate's examples into one target/<profile>/examples.
-[[example]]
-name = "protocol_probe"
-path = "examples/probe.rs"
-
-[[example]]
-name = "item_wire_probe"
-path = "examples/item_wire_probe.rs"
-
 [dev-dependencies]
 # The isolated retained-allocation integration test installs the census allocator
 # explicitly; no alloc-census feature unification with production consumers.
