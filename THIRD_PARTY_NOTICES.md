@@ -1,0 +1,35 @@
+# Third-party notices
+
+The project itself is under the MIT license in [LICENSE](LICENSE). This is what it has from others.
+
+## In this repository
+
+- **Horizon**, in `vendor/horizon`: MIT, copyright (c) 2026 Ludovic Marie and the Horizon contributors
+  ([license](vendor/horizon/LICENSE), [where it is from and what was changed](vendor/horizon/README.md)). The table in
+  `horizon-wiiu-prepare/src/species.rs` is adapted from Horizon's `horizon-client/src/mobs/species.rs`, under the same
+  license, and parts of the app follow Horizon's client.
+- **fdlibm**, Sun's math library, in Rust: `horizon-core`'s `src/jmath/fdlibm.rs`, `src/jmath/fdlibm/` and
+  `src/geometry/trig.rs` in there. Copyright (C) 1993, 2004 by Sun Microsystems, Inc. All rights reserved. Each file
+  starts with its notice, which has to stay.
+- The icon, the start-up pictures (`package/art.py` draws them), the splash texts and the shaders were made for this
+  project. No texture, sound, font or model of Minecraft is here.
+
+## Linked into the app
+
+Cargo downloads these; they aren't in the repository. `tools/licenses.py` writes all of their notices to
+`LICENSES.txt`, which has to go with every build that is given to others. In short:
+
+| License | What |
+| --- | --- |
+| MIT, or MIT at choice | most crates, among them `cafe-sys`, `serde`, `rustls`, the RustCrypto crates, `png`, `qrcodegen` |
+| MPL-2.0 | the `symphonia` crates (Ogg Vorbis), unmodified. Anybody who changes their files has to publish those files |
+| BSD-3-Clause | `curve25519-dalek`, `ed25519-dalek`, `x25519-dalek`, `subtle`; a part of `encoding_rs` |
+| ISC, Apache-2.0 | `rustls-webpki`, `untrusted`, `ring`, `zopfli` |
+| Others | `webpki-roots` (CDLA-Permissive-2.0), `xxhash-rust` (BSL-1.0), `zlib-rs` (Zlib), `unicode-ident` (a part under Unicode-3.0) |
+
+The Rust standard library, also linked in, is under MIT or Apache-2.0.
+
+## Used for building only
+
+`cargo-wiiu` (GPL-3.0) packs the program and CafeGLSL, which is based on Mesa, compiles the shaders. Neither is
+included or linked.

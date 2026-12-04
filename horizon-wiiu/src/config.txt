@@ -1,0 +1,35 @@
+# Horizon for Wii U. Lines starting with # are notes. The game's own menus change all of this too.
+
+# Servers for the list, one a line: "server = address", or "server = Name @ address".
+server =
+
+# Your name on servers, as long as there is no app ID below to sign in with.
+name = WiiU
+
+# The Microsoft app ID that signing in goes through: "MICROSOFT SIGN-IN.txt" says how to get yours. Once
+# it is here, the game plays only with a signed-in account.
+microsoft_app =
+
+# How far to see, in chunks (2 to 12). Lower is faster.
+view_distance = 8
+
+# Field of view in degrees, and how fast the right stick looks around.
+fov = 70
+sensitivity = 1.0
+invert_look = no
+
+# 0 (Moody) to 100 (Bright).
+brightness = 50
+view_bobbing = yes
+clouds = yes
+
+# What the GamePad shows: same (the TV's picture), sharp (a picture of its own, at about twice the
+# work for the graphics chip), or inventory (your inventory and nothing else, while the TV never
+# shows it; touch it any time).
+gamepad = same
+
+# Show the frame rate in the corner.
+show_fps = no
+
+# The game writes the rest of its settings here when you change them: how loud each kind of sound is
+# (0 to 100), which button does what, and so on.

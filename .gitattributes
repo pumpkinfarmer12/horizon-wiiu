@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.gsh binary
+*.png binary
+vendor/** linguist-vendored

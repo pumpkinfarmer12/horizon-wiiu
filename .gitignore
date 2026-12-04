@@ -1,0 +1,61 @@
+# Mojang's files, and what is made from them: never commit these
+/packs/
+/sdcard/
+/release/
+*.pack
+.local/
+*.jar
+*.ogg
+*.nbt
+*.mca
+
+# Secrets and personal settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+account.dat
+services.txt
+
+# Test servers and the stand-in's keys
+/test-*/
+
+# Builds
+target/
+*.elf
+*.rpx
+*.rpl
+*.wuhb
+*.wua
+*.o
+__pycache__/
+*.pyc
+
+# Logs, dumps and measurements
+*.log
+*.out
+*.dis
+/log.txt
+/log-before.txt
+/crash.txt
+/pad.txt
+*.profraw
+core.[0-9]*
+
+# The computer's and editors' own files
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+.zed/
+.claude/
+*.iml
+*.swp
+*~
+*.orig
+*.rej

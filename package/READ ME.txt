@@ -1,0 +1,55 @@
+Horizon for Wii U: how to try it
+
+You need a Wii U with Aroma (https://aroma.foryour.cafe) and a Minecraft Java 26.3 server that the
+console can reach. Servers that check Microsoft accounts (online-mode=true, as most are) need a sign-in
+first, and that a little paperwork, once: see MICROSOFT SIGN-IN.txt.
+
+1. Copy two folders onto the SD card (about 420 MB, most of it sounds):
+     wiiu/apps/horizon   into the card's   wiiu/apps
+     wiiu/horizon        into the card's   wiiu
+   DON'T replace the card's whole "wiiu" folder: Aroma is in it, and a Mac's "Replace" deletes it.
+2. Put the card in the console and start Horizon from the Wii U Menu.
+3. Choose Multiplayer, Add Server, type its address, then join it from the list.
+
+A newer version: replace wiiu/apps/horizon/horizon.wuhb AND blocks.pack in wiiu/horizon (they belong
+together), and sounds.pack if it changed. Keep the card's own config.txt: your servers and settings
+are in it.
+
+Servers behind Velocity or another proxy work, also switching between them, in online mode too once you
+are signed in. Without a sign-in the proxy must let the player in as it is (online-mode=false, or a
+plugin that lets some names in offline). Anybody who knows an address like that can join under any name:
+use a whitelist, or a login plugin.
+
+Controls (GamePad); all but + can be changed under Options, Controls, Key Binds
+  Left stick        walk, steer     Right stick        look
+  A                 jump            B                  sneak, get off what you ride
+  ZR                attack, dig     ZL                 use, place, eat, raise a shield
+  L / R             hotbar          Press left stick   sprint, swim
+  X                 inventory       Y                  swap hands
+  D-pad down        drop an item    D-pad left         pick the block looked at
+  D-pad up          hold: players   D-pad right        quick actions, if the server has any
+  +                 game menu       -                  chat and commands
+  Press right stick change the view (first person, behind, in front)
+Press A twice to fly in creative. Press A while falling to open an elytra.
+In inventories and chests: D-pad, left stick or touch to move, A take or put, Y half, X moves a stack
+across, ZL drops one, B closes. The right stick turns long lists. In creative: L and R turn the
+tabs, - searches.
+Books: left and right (or L and R) turn the pages. When writing, - on the keyboard starts a new line.
+Advancements: the D-pad goes from one to the next, L and R change the tab.
+
+The inventory on the GamePad: Options, Video Settings, GamePad: Inventory. The GamePad then shows your
+inventory and nothing else, always ready to be touched, and the TV never shows it.
+
+If something goes wrong
+  wiiu/horizon/log.txt    what it did, and how fast it ran
+  wiiu/horizon/crash.txt  why it stopped, if it did
+If the console hangs, hold POWER for four seconds. Horizon only writes to wiiu/horizon on the card.
+If it runs slowly, turn the render distance down under Options, Video Settings, and join again.
+The frame rate can be shown from the same place.
+
+blocks.pack and sounds.pack in wiiu/horizon are made from your own copy of Minecraft. Don't share them,
+nor account.dat, which is your sign-in.
+Without sounds.pack the game works, silently. Without blocks.pack it doesn't start: if you got Horizon without
+the packs, make them from your own game as the project's docs/building.md says.
+
+LICENSES.txt has the notices of the software this is made with.

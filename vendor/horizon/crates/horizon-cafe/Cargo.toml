@@ -1,0 +1,13 @@
+[package]
+name = "horizon-cafe"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wii U (Cafe OS) platform glue that Horizon's crates expect from the OS: link it into every Wii U executable"
+
+[target.'cfg(target_os = "cafe")'.dependencies]
+getrandom = "0.3"
+
+[lints]
+workspace = true

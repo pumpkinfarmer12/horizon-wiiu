@@ -1,0 +1,10 @@
+[package]
+name = "horizon-atomic"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "std::sync::atomic, plus 64-bit atomics (mutex-backed) on targets without them (the Wii U's PowerPC 750)"
+
+[lints]
+workspace = true

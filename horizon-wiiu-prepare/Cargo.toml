@@ -1,0 +1,16 @@
+[package]
+name = "horizon-wiiu-prepare"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Builds the Wii U app's block pack (models, textures) from the player's own prepared game resources"
+publish = false
+
+# Runs on the computer; its own workspace.
+[workspace]
+
+[dependencies]
+serde_json = "1.0.151"
+png = "=0.18.1"
+# NBT, for the cached collision shapes.
+horizon-core = { path = "../vendor/horizon/crates/horizon-core" }

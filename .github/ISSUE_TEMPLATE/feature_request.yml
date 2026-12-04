@@ -1,0 +1,14 @@
+name: Suggestion
+description: Something that is missing
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What is missing
+      description: If Java Edition 26.3 has it, say where.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: What you would do with it

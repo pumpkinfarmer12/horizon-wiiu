@@ -1,0 +1,25 @@
+# The part of Horizon's workspace that the Wii U app is made from (see README.md).
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.95"
+
+# Ports mirror vanilla's Java signatures, index loops and nested generic types
+# one to one so they can be checked against the decompiled sources.
+[workspace.lints.rust]
+# Cafe OS (`powerpc-nintendo-cafe`, the Wii U) is a target of its own toolchain; stable rustc
+# doesn't know the name.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("cafe"))', 'cfg(getrandom_backend, values("custom"))'] }
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+large_enum_variant = "allow"
+
+[profile.dev]
+debug = "line-tables-only"

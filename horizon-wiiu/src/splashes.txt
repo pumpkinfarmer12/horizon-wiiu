@@ -1,0 +1,17 @@
+Now in two screens!
+Also on a GamePad!
+Written in Rust!
+Big-endian!
+Three whole cores!
+Mind the atomics!
+60 frames, hopefully!
+Touch the inventory!
+Off the PC!
+Blocks on the couch!
+Press HOME to go home!
+Cube by cube!
+No cartridges needed!
+Runs on espresso!
+Great with a latte!
+Punch a tree!
+Never dig straight down!

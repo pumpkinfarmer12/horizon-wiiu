@@ -1,0 +1,41 @@
+[package]
+name = "horizon-wiiu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Horizon on the Wii U: the app (GX2 renderer, GamePad input, ProcUI loop)"
+publish = false
+
+# Its own workspace, built with the cafe toolchain.
+[workspace]
+
+[dependencies]
+# The same version std uses, so both share one set of OS imports.
+cafe-sys = "=0.3.1"
+# The Minecraft protocol and chunk payloads, from Horizon (see vendor/horizon/README.md).
+horizon-protocol = { path = "../vendor/horizon/crates/horizon-protocol" }
+# NBT, for the dimension types in the server's registry data.
+horizon-core = { path = "../vendor/horizon/crates/horizon-core" }
+# Server status answers.
+serde_json = "1"
+# Ogg Vorbis sounds.
+symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis"] }
+# Microsoft's and Mojang's services: TLS without any C.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { version = "=0.0.2-alpha", default-features = false, features = ["std", "tls12"] }
+webpki-roots = "1"
+getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+# The sign-in on the card is sealed (rustls has both already).
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+# The code to scan when signing in.
+qrcodegen = "1.8"
+# Skins and servers' icons.
+png = "=0.18.1"
+
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"
+# The processor's caches are small: less code, better placed.
+# (No link-time optimization: the system imports are in both std and the app, and clash.)
+codegen-units = 1

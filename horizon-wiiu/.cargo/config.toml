@@ -1,0 +1,3 @@
+# getrandom's custom backend on Cafe (horizon-cafe defines it).
+[target.powerpc-nintendo-cafe]
+rustflags = ['--cfg', 'getrandom_backend="custom"']

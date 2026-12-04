@@ -1,0 +1,52 @@
+name: Bug report
+description: Something doesn't work as it does in Java Edition, or at all
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is public. Please leave out server addresses, player names and anything of `account.dat` or `config.txt`. Report security problems privately (Security, Report a vulnerability).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what should have
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options: [Wii U with Aroma, Cemu with the interpreter, Cemu with the recompiler]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Server software and version
+      description: For example Paper 26.3, behind Velocity. Not its address.
+  - type: textarea
+    id: log
+    attributes:
+      label: log.txt or crash.txt
+      description: From wiiu/horizon on the SD card. Read it before you paste it.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I took out names, addresses and other personal details
+          required: true
+        - label: No game files are attached
+          required: true
