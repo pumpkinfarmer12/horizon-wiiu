@@ -146,7 +146,7 @@ fn first_bad(word: u64, count: usize, bits: usize, len: usize) -> PaletteError {
 /// Values below this are looked up in a table indexed by value once a
 /// palette outgrows the scan: every block state and biome id of 26.3.
 const DENSE_VALUES: u32 = 1 << 16;
-thread_local! {
+horizon_atomic::thread_local! {
     /// `palette_ids`' table: 1 + the id of each value seen, 0 for the others.
     /// Only the entries of the palette being built are set, and they are
     /// cleared again before it returns.

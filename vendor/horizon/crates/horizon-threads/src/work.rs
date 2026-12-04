@@ -82,7 +82,7 @@ impl Names {
     }
 }
 
-thread_local! {
+horizon_atomic::thread_local! {
     static CACHE: [[Cell<(usize, u16)>; SLOTS]; 2] = const { [const { [const { Cell::new((0, 0)) }; SLOTS] }; 2] };
     static TICK: Cell<u64> = const { Cell::new(0) };
 }

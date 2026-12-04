@@ -18,7 +18,7 @@ pub use worldgen::{WorldgenPositional, WorldgenRandom, WorldgenSource, slime_chu
 #[cfg(feature = "rng-trace")]
 pub mod trace {
     use std::cell::{Cell, RefCell};
-    thread_local! {
+    horizon_atomic::thread_local! {
         static ON: Cell<bool> = const { Cell::new(false) };
         static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }

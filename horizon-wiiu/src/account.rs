@@ -159,7 +159,7 @@ pub fn sign_in() {
         s.step = Step::Asking;
         (s.app.clone(), s.attempt)
     };
-    let _ = std::thread::Builder::new().name("sign in".into()).spawn(move || {
+    let _ = crate::sys::thread("sign in").spawn(move || {
         sys::place(sys::Core::Workers, 20);
         let tell = |step: Step| {
             let mut s = state();

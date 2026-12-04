@@ -179,7 +179,7 @@ mod tests {
     };
 
     struct CountingAllocator;
-    thread_local! {
+    horizon_atomic::thread_local! {
         static ALLOCATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
     fn count_allocation() {

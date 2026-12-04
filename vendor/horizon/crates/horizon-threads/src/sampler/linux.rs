@@ -97,7 +97,7 @@ pub fn thread_cpu_ns() -> u64 {
 // Only a dedicated, unregistered calibration thread sets this slot. Reuse the
 // sampler's once-installed handler; never swap a process-global signal handler.
 #[cfg(any(test, feature = "sampling-test-support"))]
-thread_local! {
+horizon_atomic::thread_local! {
     static CALIBRATION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 

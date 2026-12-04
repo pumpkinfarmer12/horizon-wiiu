@@ -6,6 +6,8 @@
 //! textures and models from `blocks.pack` and the sounds from `sounds.pack` (`horizon-wiiu-prepare`
 //! builds both), in `wiiu/horizon/` on the SD card. `log.txt` there tells what happened.
 
+#![feature(alloc_error_hook)]
+
 mod account;
 mod ambience;
 mod advance;
@@ -402,7 +404,7 @@ fn main() {
         view_distance.store(i32::from(view), std::sync::atomic::Ordering::Relaxed);
         let (name, known, entities, to_mesher) = (config.name.clone(), known.clone(), entities.clone(), to_mesher.clone());
         let (net_tx, net) = mpsc::channel();
-        std::thread::Builder::new().name("net".into()).spawn(move || net::run(host, port, name, view, known, entities, net_tx, to_mesher)).unwrap();
+        crate::sys::thread("net").spawn(move || net::run(host, port, name, view, known, entities, net_tx, to_mesher)).unwrap();
         net
     };
     let mut front = menu::Front::new();

@@ -28,7 +28,7 @@ static UNWINDER: Mutex<Option<StackUnwinder>> = Mutex::new(None);
 static FRAME_POINTERS: OnceLock<bool> = OnceLock::new();
 static SEED: AtomicUsize = AtomicUsize::new(0x9E37_79B9);
 
-thread_local! {
+horizon_atomic::thread_local! {
     static LEFT: Cell<isize> = const { Cell::new(0) };
     static EPOCH: Cell<u32> = const { Cell::new(0) };
     static BUSY: Cell<bool> = const { Cell::new(false) };

@@ -1,66 +1,67 @@
 # Horizon for Wii U
 
-A Minecraft: Java Edition 26.3 client for the Wii U, written in Rust. It joins ordinary Java Edition servers and
-draws the game on the TV and the GamePad. It is a port of [Horizon](https://playhorizon.dev), the Java game rewritten
-in Rust: the protocol and world code are Horizon's, and the renderer, controls, sound, menus and system code are new.
+Play Minecraft: Java Edition 26.3 on your Wii U. Join normal Java servers, on the TV or the GamePad.
 
-> **Not an official Minecraft product. Not approved by or associated with Mojang, Microsoft or Nintendo.**
-> This repository has no Minecraft code, textures, sounds or other game files, and none may be added. You make the
-> data the app needs from your own copy of Minecraft: Java Edition.
+**Works:** building, fighting, inventories, chests and crafting, creative mode, books, maps, advancements, boats and
+minecarts, the Nether and the End, sound, and servers with a lobby (Velocity).
 
-## State
+**Doesn't work yet:** single player, the recipe book, capes, server resource packs.
 
-| | |
-| --- | --- |
-| Playing on servers | Works, on a real console and in Cemu. Building, fighting, containers, creative, books, maps, advancements, vehicles, the three dimensions, sound |
-| Servers behind Velocity | Works, also switching between them |
-| Online-mode servers (Microsoft sign-in) | Written, but only ever tested against a local stand-in. It needs an app ID of your own that Mojang has approved: [configuration](docs/configuration.md) |
-| Single player | Not there |
-| Also missing | Recipe book, capes, armour trims and dyed leather, server resource packs, custom fonts, End credits, deleting chat messages, checking other players' chat signatures |
-
-It has been played on few consoles. Expect rough edges.
+**Most public servers need a Microsoft sign-in.** It is built in, but you have to
+[set it up once](docs/configuration.md#microsoft-sign-in), and nobody has tried it with a real account yet. Servers
+with `online-mode=false` work right away.
 
 ## What you need
 
-To play:
+- A Wii U with [Aroma](https://aroma.foryour.cafe) and about 450 MB free on its SD card
+- Minecraft: Java Edition. Play 26.3 once from the official launcher, so its files are on your computer
+- A Mac or Linux computer, with [Rust](https://rustup.rs), Git and Python 3 ([Windows](docs/building.md#windows))
 
-- a Wii U with [Aroma](https://aroma.foryour.cafe),
-- your own Minecraft: Java Edition, with 26.3 played once from the launcher,
-- a server for 26.3.
-
-To build, also a computer with the tools in [docs/building.md](docs/building.md). **One of them can't be downloaded
-ready to use:** the Rust standard library for the Wii U needs changes that aren't part of this repository.
-[That page](docs/building.md#1-rust-for-the-wii-u) says which and why.
-
-## Quick start
+## Build it
 
 ```sh
-cp .env.example .env             # optional settings
-./dev.sh check                   # which tools are found
-./dev.sh packs /path/to/horizon/.local/horizon-client/26.3
-./dev.sh package
+git clone https://github.com/pumpkinfarmer12/horizon-wiiu.git
+cd horizon-wiiu
+./build.sh
 ```
 
-Then copy the two folders from `sdcard/wiiu` to the card as [READ ME.txt](package/READ%20ME.txt) says. **Don't replace
-the card's whole `wiiu` folder: Aroma is in it.** The same file has the controls.
+This fetches everything else it needs, reads the textures and sounds from your Minecraft, and builds the app. It takes
+a few minutes.
 
-## Documentation
+## Install it
 
-- [Building](docs/building.md): tools, game data, building, packaging
-- [Configuration](docs/configuration.md): `config.txt`, environment variables, Microsoft sign-in
-- [Development](docs/development.md): how the code is laid out, testing, running in Cemu
-- [Troubleshooting](docs/troubleshooting.md)
-- [Contributing](CONTRIBUTING.md) and [security](SECURITY.md)
+1. Copy `sdcard/wiiu/apps/horizon` into `wiiu/apps` on the SD card.
+2. Copy `sdcard/wiiu/horizon` into `wiiu` on the SD card.
+3. Start Horizon from the Wii U Menu, then choose Multiplayer and Add Server.
 
-## Credits and license
+**Don't replace the card's whole `wiiu` folder.** Aroma is in there.
 
-- [Horizon](https://playhorizon.dev) by Ludovic Marie and the Horizon contributors, under the MIT license. The parts
-  used are in [`vendor/horizon`](vendor/horizon/README.md), with its license.
-- [cafe-sys and the Rust port to the Wii U](https://github.com/rust-wiiu), and
-  [CafeGLSL](https://github.com/Exzap/CafeGLSL), which compiled the shaders.
-- Everything else that is linked in: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+To update, run `git pull` and `./build.sh`, then copy `horizon.wuhb` and both `.pack` files again.
 
-The code written for this port is under the [MIT license](LICENSE) too. It doesn't cover Minecraft, nor the packs you
-make from your own copy of it.
+## Controls
 
-Minecraft is a trademark of Mojang Synergies AB. Wii U is a trademark of Nintendo.
+| Button | Does | Button | Does |
+| --- | --- | --- | --- |
+| Left stick | Walk | Right stick | Look |
+| A | Jump | B | Sneak |
+| ZR | Attack, dig | ZL | Use, place |
+| L / R | Change hotbar slot | X | Inventory |
+| + | Menu | - | Chat |
+
+You can change them in the game's options. [All controls](package/READ%20ME.txt)
+
+## Help
+
+- [Something doesn't work](docs/troubleshooting.md)
+- [Settings and signing in](docs/configuration.md)
+- [More about building](docs/building.md)
+- [Working on the code](docs/development.md) and [contributing](CONTRIBUTING.md)
+
+## Credits
+
+Made from [Horizon](https://playhorizon.dev), Minecraft rewritten in Rust, by Ludovic Marie and the Horizon
+contributors. It runs on the Wii U thanks to [rust-wiiu](https://github.com/rust-wiiu).
+[Everything else it uses](THIRD_PARTY_NOTICES.md). [MIT license](LICENSE).
+
+Not an official Minecraft product. Not approved by or associated with Mojang, Microsoft or Nintendo. The `.pack` files
+you build contain Mojang's work, so keep them to yourself.

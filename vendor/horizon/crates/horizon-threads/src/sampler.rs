@@ -71,7 +71,7 @@ struct Cells {
     dim: AtomicU8,
 }
 
-thread_local! {
+horizon_atomic::thread_local! {
     static CTX: Cells = const { Cells { tick: AtomicU64::new(0), span: AtomicU16::new(0), entity: AtomicU16::new(0),
         chunk: (AtomicI32::new(0), AtomicI32::new(0)), block: AtomicU16::new(0), dim: AtomicU8::new(0) } };
     static LOCAL: Cell<*const ThreadState> = const { Cell::new(std::ptr::null()) };

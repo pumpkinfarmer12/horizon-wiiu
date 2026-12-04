@@ -4,10 +4,10 @@
 
 | What you see | What it is |
 | --- | --- |
-| `no Rust toolchain for the Wii U` | [Building, step 1](building.md#1-rust-for-the-wii-u). `rustup toolchain list` should have `cafe`, or set `CAFE_RUSTC` |
-| `error: no such command: +nightly` | Another `cargo` comes before rustup's on the `PATH` |
-| `cargo-wiiu not found` | Install it, or set `CARGO_WIIU` |
-| `no prepared game resources at …` | The folder isn't what `horizon-prepare` wrote. It ends in `.local/horizon-client/26.3` |
+| `Rust isn't installed` | Get it from [rustup.rs](https://rustup.rs). A Rust from a package manager isn't enough |
+| `couldn't read it. Minecraft …` | Play 26.3 once from the official launcher. If it is in an unusual place, set `HORIZON_MINECRAFT_DIR` in `.env` ([example](../.env.example)) |
+| `couldn't fetch …` | Check the connection and run `./build.sh` again. It goes on where it stopped |
+| `linker 'cc' not found` | Install a C compiler: `xcode-select --install` on a Mac, `build-essential` on Ubuntu |
 | `too many atomics: make espresso_stubs larger` | The app has grown: raise the size of `espresso_stubs` in `horizon-wiiu/src/sys.rs` |
 | `warning: your user name … is still in …` | Look where, before you give the build to anybody |
 

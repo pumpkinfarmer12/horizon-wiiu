@@ -5,24 +5,27 @@
 | `horizon-wiiu/` | The app: GX2 renderer, GamePad, sound, menus, network thread, sign-in |
 | `horizon-wiiu-prepare/` | Runs on the computer; makes the packs |
 | `vendor/horizon/` | Horizon's crates, with the changes the Wii U needs ([list](../vendor/horizon/README.md)) |
-| `shaders/` | GLSL sources; `./dev.sh shaders` compiles them to the `.gsh` files in `horizon-wiiu/src` |
+| `vendor/unwinding/` | For panics: the unwinding crate, with support for the Wii U's processor |
+| `shaders/` | GLSL sources; `./dev.sh shaders` compiles them to the `.gsh` files in `horizon-wiiu/src`, with [CafeGLSL](https://github.com/Exzap/CafeGLSL) |
 | `package/` | Texts for the SD card, and `art.py`, which draws the icon and start-up pictures |
 | `tools/` | Steps of the build, and a stand-in for Microsoft's services |
 
 Each file in `horizon-wiiu/src` starts with what it is for; begin with `main.rs`. The console is big-endian, has three
-cores, 32-bit atomics only and no memory protection below a stack. `horizon-atomic` stands in for 64-bit atomics.
+cores, 32-bit atomics only and no memory protection below a stack. `horizon-atomic` stands in for 64-bit atomics and
+for `thread_local!`. Start threads with `sys::thread`, which gives them a stack that is large enough.
 
 ## Running in Cemu
 
 ```sh
-./dev.sh card     # the packs onto Cemu's SD card
+./dev.sh packs
 ./dev.sh build
 ./dev.sh run      # with Cemu's interpreter: slow, but right
 ./dev.sh log
 ```
 
-`run fast` uses Cemu's recompiler, which gets some of this code wrong. Use it for timing and for looking around, and
+`run` also puts the packs on Cemu's SD card. `run fast` uses Cemu's recompiler, which gets some of this code wrong. Use it for timing and for looking around, and
 check anything strange with the interpreter. Some things show only on a console: the HOME menu, atomics, real speed.
+The interpreter runs all three cores as one: when it is slow, as with the window hidden, the world may not appear.
 For `dev.sh log` turn on all categories in Cemu's logging settings.
 
 ## Demo builds
@@ -59,10 +62,11 @@ involved.
 
 ```sh
 cd vendor/horizon
-cargo +stable test --locked --workspace --exclude horizon-protocol
+cargo +stable test --locked --workspace --exclude horizon-protocol --exclude horizon-prepare
 cargo +stable test --locked --release -p horizon-protocol
 ```
 
 The protocol crate's tests need an optimized build: some run on a small stack on purpose. One of `horizon-core`'s
-compares NaN bits and needs an unoptimized one. Ignored tests need prepared game data or are measurements.
+compares NaN bits and needs an unoptimized one. Those of `horizon-prepare` need the rest of Horizon.
+Ignored tests need prepared game data or are measurements.
 The app has no automatic tests; check changes in Cemu, and on a console if you can.

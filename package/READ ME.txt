@@ -50,6 +50,6 @@ The frame rate can be shown from the same place.
 blocks.pack and sounds.pack in wiiu/horizon are made from your own copy of Minecraft. Don't share them,
 nor account.dat, which is your sign-in.
 Without sounds.pack the game works, silently. Without blocks.pack it doesn't start: if you got Horizon without
-the packs, make them from your own game as the project's docs/building.md says.
+the packs, get the project's source code and make them from your own game with: ./dev.sh packs
 
 LICENSES.txt has the notices of the software this is made with.

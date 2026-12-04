@@ -889,7 +889,7 @@ impl ProcessorList {
     ) -> Result<Self, DecodeError> {
         // Lists name lists (a pillar's, Lithostitched's): a cycle of names
         // is refused rather than followed.
-        thread_local!(static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        horizon_atomic::thread_local!(static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
         let depth = DEPTH.get();
         if depth >= 16 {
             return Err(DecodeError::Field("processor lists nest too deep"));

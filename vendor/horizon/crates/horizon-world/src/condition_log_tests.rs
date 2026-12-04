@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::json;
 use std::cell::RefCell;
-thread_local! {
+horizon_atomic::thread_local! {
     static RECORDS: RefCell<Vec<(log::Level, String)>> = const { RefCell::new(Vec::new()) };
 }
 struct Capture;

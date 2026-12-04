@@ -1,0 +1,4 @@
+# The standard library for the Wii U (see dev.sh) was made from a Rust of this day, and only fits a compiler that old.
+[toolchain]
+channel = "nightly-2026-10-10"
+profile = "minimal"

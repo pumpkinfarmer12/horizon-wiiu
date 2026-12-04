@@ -51,7 +51,7 @@ impl<'de> Deserialize<'de> for Row {
     }
 }
 
-thread_local! {
+horizon_atomic::thread_local! {
     /// The strings the states being read share (`with_shared_strings`).
     static STRINGS: RefCell<Option<SharedStrings>> = const { RefCell::new(None) };
 }

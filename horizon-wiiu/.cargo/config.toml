@@ -1,3 +1,18 @@
-# getrandom's custom backend on Cafe (horizon-cafe defines it).
+# The Wii U isn't a target rustc knows, but it can be told: powerpc-nintendo-cafe.json is the description from
+# rust-wiiu's fork of Rust. The standard library is built along with the app, from that fork's sources;
+# __CARGO_TESTS_ONLY_SRC_ROOT says where they are (dev.sh fetches them and sets it).
+[build]
+target = "powerpc-nintendo-cafe.json"
+
+[unstable]
+json-target-spec = true
+build-std = ["std", "panic_unwind"]
+
 [target.powerpc-nintendo-cafe]
-rustflags = ['--cfg', 'getrandom_backend="custom"']
+rustflags = [
+    # getrandom's custom backend on Cafe (horizon-cafe defines it).
+    '--cfg', 'getrandom_backend="custom"',
+    # The standard library's calls of these go through horizon-cafe (src/system.rs).
+    '-Clink-arg=--wrap=OSCreateThread',
+    '-Clink-arg=--wrap=socket',
+]

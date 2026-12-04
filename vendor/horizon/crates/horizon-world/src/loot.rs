@@ -198,7 +198,7 @@ pub struct LootLevel {
     pub thundering: bool,
 }
 
-thread_local! {
+horizon_atomic::thread_local! {
     static NATIVE_LOOT_PLACE: RefCell<Option<Arc<LootPlace>>> = const { RefCell::new(None) };
 }
 

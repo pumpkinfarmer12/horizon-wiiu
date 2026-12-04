@@ -234,7 +234,7 @@ pub enum Way {
     Down,
 }
 
-thread_local! {
+horizon_atomic::thread_local! {
     static ACTIVE: Cell<Option<(&'static Ids, Way)>> = const { Cell::new(None) };
     static TRIM_PATTERNS: RefCell<HashMap<i32,i32>> = RefCell::new(HashMap::new());
     static LEGACY_REGISTRIES: RefCell<Option<Arc<LegacyRegistries>>> = const { RefCell::new(None) };

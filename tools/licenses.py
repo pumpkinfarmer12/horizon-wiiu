@@ -2,14 +2,14 @@
 """Writes the copyright notices and licenses of everything that is linked into the app, for a build that is given
 to others. They come from the crates' own files in cargo's cache, for the versions in Cargo.lock.
 
-usage: licenses.py OUT.txt   (dev.sh package does this; CAFE_RUSTC is the Wii U toolchain's rustc)"""
+usage: licenses.py OUT.txt TOOLCHAIN   (dev.sh package does this)"""
 import json
 import os
 import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TARGET = "powerpc-nintendo-cafe"
+TARGET = "powerpc-nintendo-cafe.json"
 MPL = "Mozilla Public License 2.0: https://mozilla.org/MPL/2.0/\nUnmodified. Its source code is at {} and https://crates.io/crates/{}/{}\n"
 # Crates that come without a license file.
 WITHOUT = {"qrcodegen": "The MIT License (MIT)\nCopyright (c) Project Nayuki. https://www.nayuki.io/page/qr-code-generator-library\n"}
@@ -29,12 +29,9 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 
 
 def linked():
-    env = dict(os.environ)
-    if env.get("CAFE_RUSTC"):
-        env["RUSTC"] = env["CAFE_RUSTC"]
     meta = json.loads(subprocess.run(
-        ["cargo", "+nightly", "metadata", "--locked", "--filter-platform", TARGET, "--format-version", "1"],
-        cwd=f"{ROOT}/horizon-wiiu", env=env, stdout=subprocess.PIPE, check=True).stdout)
+        ["rustup", "run", sys.argv[2], "cargo", "metadata", "--locked", "--filter-platform", TARGET, "--format-version", "1"],
+        cwd=f"{ROOT}/horizon-wiiu", stdout=subprocess.PIPE, check=True).stdout)
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     seen, todo = set(), [meta["resolve"]["root"]]

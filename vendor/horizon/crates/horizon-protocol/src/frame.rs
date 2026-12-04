@@ -96,7 +96,7 @@ pub fn contents(body: &[u8], threshold: Option<usize>) -> Result<Vec<u8>> {
     Ok(inner)
 }
 
-thread_local! {
+horizon_atomic::thread_local! {
     /// This thread's zlib compressor, reset for each packet. A new one per
     /// packet allocated and cleared zlib's window and hash tables (some
     /// 300 KiB) every time, which cost more than compressing a small packet.

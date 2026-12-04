@@ -122,7 +122,7 @@ impl Sound {
             return Sound(None);
         }
         let (tx, rx) = mpsc::channel();
-        let ok = std::thread::Builder::new().name("sound".into()).spawn(move || Engine::open(&path).map(|e| e.run(&rx)));
+        let ok = crate::sys::thread("sound").spawn(move || Engine::open(&path).map(|e| e.run(&rx)));
         Sound(ok.is_ok().then_some(tx))
     }
 
@@ -306,7 +306,7 @@ impl Engine {
         }
         let (tx, jobs) = mpsc::channel::<Job>();
         let (out, path) = (self.done.0.clone(), self.path.clone());
-        let _ = std::thread::Builder::new().name("decoder".into()).spawn(move || {
+        let _ = crate::sys::thread("decoder").spawn(move || {
             crate::sys::place(crate::sys::Core::Workers, 19);
             let Ok(mut file) = File::open(&path) else { return };
             for j in jobs {
@@ -406,7 +406,7 @@ impl Engine {
                 let Some(place) = self.by_name.get(&name).copied().and_then(|e| self.choose(e)).and_then(|(file, _)| self.place_of(file)) else { return };
                 self.discs.insert(at, name.clone());
                 let (tx, path) = (self.records.0.clone(), self.path.clone());
-                let _ = std::thread::Builder::new().name("record".into()).spawn(move || {
+                let _ = crate::sys::thread("record").spawn(move || {
                     crate::sys::place(crate::sys::Core::Workers, 24);
                     let _work = crate::sys::work();
                     if let Some(bytes) = File::open(&path).ok().and_then(|mut f| read(&mut f, place)) {
@@ -505,7 +505,7 @@ impl Engine {
             if let Some(at) = self.by_name.get(&name).copied().and_then(|e| self.choose(e)).and_then(|(file, _)| self.place_of(file)) {
                 // A song takes a while to read and decode, behind everything else.
                 let (tx, path) = (self.songs.0.clone(), self.path.clone());
-                let _ = std::thread::Builder::new().name("song".into()).spawn(move || {
+                let _ = crate::sys::thread("song").spawn(move || {
                     crate::sys::place(crate::sys::Core::Workers, 25);
                     let _work = crate::sys::work();
                     let pcm = File::open(&path).ok().and_then(|mut f| read(&mut f, at)).and_then(|b| decode(b, true));

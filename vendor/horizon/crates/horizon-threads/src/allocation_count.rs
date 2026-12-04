@@ -2,7 +2,7 @@
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 
-thread_local! {
+horizon_atomic::thread_local! {
     static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 

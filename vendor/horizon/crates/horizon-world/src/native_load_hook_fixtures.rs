@@ -1,6 +1,6 @@
 //! One installer for the world library test binary; observations belong to each test thread.
 use super::*;
-thread_local! {
+horizon_atomic::thread_local! {
     static CONTEXT: std::cell::RefCell<Option<(String, Option<LootStack>)>> = const { std::cell::RefCell::new(None) };
     static ABILITY: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
 }

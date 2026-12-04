@@ -17,7 +17,7 @@ use horizon_core::{
 };
 use std::{cell::RefCell, io};
 
-thread_local! {
+horizon_atomic::thread_local! {
     static SCRATCH_DENSITY: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 

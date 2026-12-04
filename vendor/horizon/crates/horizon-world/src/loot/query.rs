@@ -39,7 +39,7 @@ impl LootQuery {
         // #1270: the global loot modifier pass belongs here.
     }
 }
-thread_local! { static QUERY: RefCell<Option<Rc<LootQuery>>> = const { RefCell::new(None) }; }
+horizon_atomic::thread_local! { static QUERY: RefCell<Option<Rc<LootQuery>>> = const { RefCell::new(None) }; }
 /// Supply parameters and inspect the root's completed queried id. Restores on unwind.
 pub fn with_query<T>(query: Rc<LootQuery>, roll: impl FnOnce() -> T) -> T {
     struct Restore(Option<Rc<LootQuery>>);

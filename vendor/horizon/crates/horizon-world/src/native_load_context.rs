@@ -218,6 +218,7 @@ impl LoopContext {
 /// Capture regular UTF-8 files only, never following symlinks (even within the root).
 /// Refused keys are absent. Limits are measured before whitespace trimming.
 pub const MAX_SETTING_BYTES: usize = 64 * 1024;
+#[cfg_attr(target_os = "cafe", allow(dead_code))]
 const MAX_VISITED_NAMES: usize = 4096;
 pub const MAX_SETTING_KEYS: usize = 1024;
 pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -297,6 +298,7 @@ pub fn capture_settings<'a>(
 
 // Reject the whole package beyond the enumeration budget: retaining an arbitrary
 // prefix would make the result depend on filesystem enumeration order again.
+#[cfg_attr(target_os = "cafe", allow(dead_code))]
 fn sorted_names(
     names: impl Iterator<Item = std::io::Result<String>>,
 ) -> std::io::Result<Vec<String>> {

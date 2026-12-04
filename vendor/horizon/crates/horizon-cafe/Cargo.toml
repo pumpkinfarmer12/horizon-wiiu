@@ -8,6 +8,8 @@ description = "Wii U (Cafe OS) platform glue that Horizon's crates expect from t
 
 [target.'cfg(target_os = "cafe")'.dependencies]
 getrandom = "0.3"
+# The version std uses.
+cafe-sys = "=0.3.1"
 
 [lints]
 workspace = true

@@ -38,7 +38,7 @@ struct Talk {
 /// Starts talking on a connection; it ends when nobody has anything to say any more.
 pub fn start(outbox: Outbox, checks: bool) -> Sender<Word> {
     let (tx, words) = mpsc::channel();
-    let _ = std::thread::Builder::new().name("talk".into()).spawn(move || {
+    let _ = crate::sys::thread("talk").spawn(move || {
         sys::place(sys::Core::Workers, 17);
         let mut t = Talk { outbox, checks, signer: None, seen: LastSeenTracker::default(), cache: SignatureCache::default(), commands: None, last: 0 };
         t.sign_up();

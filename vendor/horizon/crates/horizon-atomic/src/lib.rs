@@ -12,6 +12,14 @@
 
 pub use std::sync::atomic::*;
 
+mod local;
+pub use local::LocalKey;
+
+#[cfg(target_os = "cafe")]
+pub use table_thread_local as thread_local;
+#[cfg(not(target_os = "cafe"))]
+pub use std::thread_local;
+
 #[cfg(not(target_has_atomic = "64"))]
 mod wide {
     use std::sync::atomic::Ordering;

@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 /// schema registers the id. Such a tree carries this key until the data is written.
 pub(in crate::datafix) const UNTYPED: &str = "\u{0}untyped";
 
-thread_local! {
+horizon_atomic::thread_local! {
     /// Set while the data is read with its own schema: the walkers mark what is untyped.
     static MARKING: Cell<bool> = const { Cell::new(false) };
 }

@@ -20,7 +20,7 @@ impl LootTags for super::LootData {
 }
 
 #[cfg(test)]
-thread_local! { static STEP_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+horizon_atomic::thread_local! { static STEP_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
 
 /// Build a requested tag iteratively, each tag it names (adding or removing)
 /// built once before it, without a depth limit. A cycle builds nothing.

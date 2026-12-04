@@ -55,7 +55,7 @@ pub type ModStructureTypes = BTreeMap<String, Arc<dyn ModStructureType>>;
 static MOD_TYPES: OnceLock<ModStructureTypes> = OnceLock::new();
 
 #[cfg(test)]
-thread_local! {
+horizon_atomic::thread_local! {
     /// The types a test installs, in place of the process-wide table.
     static TEST_TYPES: std::cell::Cell<Option<&'static ModStructureTypes>> =
         const { std::cell::Cell::new(None) };

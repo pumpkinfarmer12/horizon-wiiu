@@ -23,7 +23,8 @@ services.txt
 # Test servers and the stand-in's keys
 /test-*/
 
-# Builds
+# Builds, and the tools for them
+/.tools/
 target/
 *.elf
 *.rpx

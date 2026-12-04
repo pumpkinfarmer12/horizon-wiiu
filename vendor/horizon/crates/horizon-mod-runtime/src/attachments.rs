@@ -967,7 +967,7 @@ impl Attachments {
     /// Refuse a namespace whose saved form isn't a compound: nothing under it can be read or
     /// written without losing it.
     fn check_namespace(&self, namespace: &str) -> Result<(), AttachmentError> {
-        thread_local! {
+        horizon_atomic::thread_local! {
             static NAMESPACE: std::cell::RefCell<JavaString> = Default::default();
         }
         let invalid = self.raw.as_ref().is_some_and(|raw| {

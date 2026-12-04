@@ -10,7 +10,12 @@
 //! - Cemu reports success from `NSSGetRandom` but leaves the buffer as it was (zeros). A request of 8
 //!   bytes or more that comes back all zero (and any after one) is therefore refilled from a time-seeded generator, with a
 //!   warning: fine for testing in Cemu, not secret. A real console never takes that path.
-#![cfg_attr(target_os = "cafe", feature(random))]
+#![cfg_attr(target_os = "cafe", feature(random, thread_spawn_hook))]
+
+#[cfg(target_os = "cafe")]
+mod system;
+#[cfg(target_os = "cafe")]
+pub use system::start;
 
 #[cfg(target_os = "cafe")]
 #[unsafe(no_mangle)]

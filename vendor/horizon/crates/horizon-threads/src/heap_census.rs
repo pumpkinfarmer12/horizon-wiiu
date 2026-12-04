@@ -30,7 +30,7 @@ static NAME_LEN: [AtomicUsize; TAGS] = [const { AtomicUsize::new(0) }; TAGS];
 /// The next free slot; slot 0 is [`UNTAGGED`].
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 
-thread_local! {
+horizon_atomic::thread_local! {
     static STEP: Cell<u32> = const { Cell::new(NONE) };
     static THREAD: Cell<u32> = const { Cell::new(NONE) };
     /// Allocations this thread made before its tag settled: std names a

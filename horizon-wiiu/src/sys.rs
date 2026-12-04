@@ -31,8 +31,8 @@ core::arch::global_asm!(
     ".globl espresso_stubs",
     ".type espresso_stubs,@function",
     "espresso_stubs:",
-    ".space 65536",
-    ".size espresso_stubs, 65536",
+    ".space 131072",
+    ".size espresso_stubs, 131072",
     ".text",
 );
 
@@ -122,11 +122,14 @@ pub fn wake() {
 /// Starts the log file (written by its own thread: the SD card is slow) and makes a panic leave
 /// `crash.txt` and show its message.
 pub fn start() {
+    horizon_cafe::start();
+    // Not a panic: there is no memory for one.
+    std::alloc::set_alloc_error_hook(|_| fatal(c"Horizon stopped: out of memory."));
     // Used, so the linker keeps it.
     std::hint::black_box(espresso_stubs as *const ());
     let (tx, rx) = mpsc::channel::<Line>();
     let _ = LOG.set(tx);
-    let _ = std::thread::Builder::new().name("log".into()).spawn(move || {
+    let _ = thread("log").spawn(move || {
         place(Core::Workers, 24);
         let _ = fs::create_dir_all(FOLDER);
         let path = format!("{FOLDER}/log.txt");
@@ -170,12 +173,23 @@ pub fn start() {
 pub fn stop(message: &str) -> ! {
     println!("{message}");
     let _ = fs::write(format!("{FOLDER}/crash.txt"), message);
-    let text = std::ffi::CString::new(message.replace('\0', " ")).unwrap_or_default();
+    fatal(&std::ffi::CString::new(message.replace('\0', " ")).unwrap_or_default())
+}
+
+fn fatal(text: &core::ffi::CStr) -> ! {
     // Cemu doesn't implement OSFatal and comes back from it.
     let fatal: unsafe extern "C" fn(*const core::ffi::c_char) -> ! = debug::fatal;
     let fatal: unsafe extern "C" fn(*const core::ffi::c_char) = unsafe { core::mem::transmute(fatal) };
-    unsafe { fatal(text.as_ptr()) };
-    std::process::exit(1)
+    unsafe {
+        fatal(text.as_ptr());
+        cafe_sys::coreinit::exit::exit(1)
+    }
+}
+
+/// A thread to start, with a name and a stack like a computer's. (A stack that is too small writes over other memory:
+/// nothing on the console notices.)
+pub fn thread(name: &str) -> std::thread::Builder {
+    std::thread::Builder::new().name(name.into()).stack_size(2 << 20)
 }
 
 pub enum Core {

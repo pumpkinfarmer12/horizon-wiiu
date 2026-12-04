@@ -9,7 +9,8 @@ use horizon_protocol::item::{Component, Hashed, Stack, component};
 use crate::pack::Item;
 use crate::screen::{Kind, Slot};
 
-/// ContainerInput, with the button that goes along.
+/// ContainerInput, with the button that goes along. (The app has no buttons for two of them yet.)
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Input {
     /// Take or put: all of it, or half and one.

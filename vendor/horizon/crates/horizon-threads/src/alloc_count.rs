@@ -54,7 +54,7 @@ static TABLE: [Slot; SLOTS] = [const {
 /// The next slot to give; slot 0 is the one threads share past the table's end.
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(1);
 
-thread_local! {
+horizon_atomic::thread_local! {
     // Const and with no destructor, so it works while a thread starts and exits.
     static SLOT: Cell<u16> = const { Cell::new(UNASSIGNED) };
 }

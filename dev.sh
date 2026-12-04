@@ -1,13 +1,12 @@
 #!/bin/sh
-# Builds, packages and runs Horizon for Wii U. Settings come from the environment or from .env
-# (see .env.example); docs/building.md tells how to get the tools.
-#   dev.sh check            say which tools are found
-#   dev.sh packs [FOLDER]   make blocks.pack and sounds.pack from the resources Horizon prepared
+# The steps of build.sh one by one, and what helps with working on the app (docs/development.md).
+# Settings come from the environment or from .env (see .env.example).
+#   dev.sh setup            fetch the tools for building into .tools/
+#   dev.sh packs            make blocks.pack and sounds.pack from your own Minecraft
 #   dev.sh build [demo]     build the app and its RPX
-#   dev.sh package          build it for your console: an SD card's contents in sdcard/
-#   dev.sh package bare     the same without the packs, in release/: the only kind to give to others
+#   dev.sh package          all of that, and an SD card's contents in sdcard/ (this is build.sh)
+#   dev.sh package bare     without the packs, in release/: the only kind to give to others
 #   dev.sh shaders          compile shaders/ again (only after changing them)
-#   dev.sh card             put the packs and a config.txt on Cemu's SD card
 #   dev.sh run [fast]       (re)start the app in Cemu; fast: with its recompiler
 #   dev.sh pad [ms] x ly=1  hold GamePad buttons and sticks in a demo build
 #   dev.sh log [pattern]    the app's own output
@@ -31,71 +30,119 @@ if [ "$(uname)" = Darwin ]; then
 else
   : "${CEMU:=cemu}" "${CEMU_DATA:=${XDG_DATA_HOME:-$HOME/.local/share}/Cemu}"
 fi
-: "${CARGO_WIIU:=cargo-wiiu}" "${GLSLCOMPILER:=glslcompiler}" "${PACKS:=$W/packs}"
-[ -n "$CAFE_RUSTC" ] || CAFE_RUSTC=$(rustup which --toolchain cafe rustc 2> /dev/null)
+: "${GLSLCOMPILER:=glslcompiler}" "${PACKS:=$W/packs}"
+# Where rustup is when it isn't on the PATH.
+PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin:/opt/homebrew/opt/rustup/bin:/usr/local/opt/rustup/bin"
 CARD="$CEMU_DATA/sdcard/wiiu/horizon"
 LOG="$CEMU_DATA/log.txt"
 REL="$W/horizon-wiiu/target/powerpc-nintendo-cafe/release/horizon-wiiu"
 
+
+# What building takes besides rustup, git and Python, each at the version that is known to work. The compiler is the
+# usual Rust. Only the standard library is special: rust-wiiu's, as it is, with the crate in vendor/unwinding.
+T="$W/.tools"
+RUST=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$W/rust-toolchain.toml")
+STD=https://github.com/rust-wiiu/rust.git STD_AT=62606b70e351edb297db1fdd4b99c8b8ca440d38
+BACKTRACE=https://github.com/rust-lang/backtrace-rs.git BACKTRACE_AT=d902726a1dcdc1e1c66f73d1162181b5423c645b
+CARGO_WIIU=0.4.1
+JARS=https://piston-data.mojang.com/v1/objects
+
 fail() { echo "dev.sh: $*" >&2; exit 1; }
-need() { command -v "$1" > /dev/null 2>&1 || fail "$2 not found ($1). Set $3, or see docs/building.md."; }
-need_rustc() { [ -n "$CAFE_RUSTC" ] && [ -x "$CAFE_RUSTC" ] || fail "no Rust toolchain for the Wii U. Set CAFE_RUSTC, or see docs/building.md."; }
-need_packs() {
-  for f in blocks.pack sounds.pack; do [ -f "$PACKS/$f" ] || fail "$PACKS/$f is missing: run \"dev.sh packs FOLDER\" first."; done
+step() { echo "==> $*"; }
+need() { command -v "$1" > /dev/null 2>&1 || fail "$2 not found ($1). Set $3."; }
+# This Rust, whatever else is on the PATH.
+cargo() { rustup run "$RUST" cargo "$@"; }
+fetch() { # folder address commit [only]: one commit of a repository, without its history
+  [ "$(git -C "$1" rev-parse HEAD 2> /dev/null)" = "$3" ] && return
+  rm -rf "$1.new" "$1" && git init -q "$1.new" && git -C "$1.new" remote add origin "$2" || return 1
+  [ -z "$4" ] || git -C "$1.new" sparse-checkout set --no-cone "$4" || return 1
+  git -C "$1.new" fetch -q --depth 1 --filter=blob:none origin "$3" \
+    && git -C "$1.new" -c advice.detachedHead=false checkout -q FETCH_HEAD && mv "$1.new" "$1"
+}
+setup() {
+  for tool in git curl python3; do command -v $tool > /dev/null 2>&1 || fail "$tool isn't installed."; done
+  command -v rustup > /dev/null 2>&1 || fail "Rust isn't installed. Get it from https://rustup.rs, then run this again."
+  mkdir -p "$T" || exit 1
+  rustup run "$RUST" rustc --version > /dev/null 2>&1 || {
+    step "Installing Rust $RUST"; rustup toolchain install "$RUST" --profile minimal --no-self-update || exit 1; }
+  [ "$(git -C "$T/rust" rev-parse HEAD 2> /dev/null)" = "$STD_AT" ] || step "Fetching the Wii U's standard library"
+  fetch "$T/rust" "$STD" "$STD_AT" /library/ || fail "couldn't fetch $STD"
+  # (The commit that one names for this isn't public.)
+  fetch "$T/rust/library/backtrace" "$BACKTRACE" "$BACKTRACE_AT" || fail "couldn't fetch $BACKTRACE"
+  [ -e "$T/unwinding" ] || ln -s ../vendor/unwinding "$T/unwinding" || exit 1
+  [ "$("$T/bin/cargo-wiiu" wiiu --version 2> /dev/null)" = "cargo-wiiu $CARGO_WIIU" ] || {
+    step "Installing cargo-wiiu"; cargo install -q cargo-wiiu --version "$CARGO_WIIU" --locked --force --root "$T" || exit 1; }
+}
+packs() { # unless there are some already, made by this version of the tool
+  if [ -f "$PACKS/sounds.pack" ] && [ -f "$PACKS/blocks.pack" ] \
+    && [ -z "$(find "$W/horizon-wiiu-prepare/src" -newer "$PACKS/blocks.pack")" ]; then return; fi
+  mkdir -p "$PACKS" && PACKS=$(cd "$PACKS" && pwd) || exit 1
+  H="$W/vendor/horizon"
+  # The game's own program tells what the blocks and items are like. Half of that is in the server's.
+  sha1=$(sed -n 's/.*"server_sha1": "\(.*\)".*/\1/p' "$H/research-lock.json")
+  if [ ! -f "$T/server.jar" ] && [ -z "$HORIZON_SERVER_JAR" ]; then
+    step "Fetching Minecraft's server.jar from Mojang"
+    curl -fsSL -o "$T/server.jar.new" "$JARS/$sha1/server.jar" && mv "$T/server.jar.new" "$T/server.jar" || fail "couldn't fetch it"
+  fi
+  step "Reading your Minecraft"
+  (cd "$H" && cargo run -q --release --locked -p horizon-prepare -- --prepare --complete --root "$H" \
+    --server-jar "${HORIZON_SERVER_JAR:-$T/server.jar}") > "$T/game.txt" 2>&1 || {
+    tail -5 "$T/game.txt" >&2
+    fail "couldn't read it. Minecraft: Java Edition 26.3 must have been played once from the official launcher. All of it: $T/game.txt"; }
+  step "Making the packs"
+  (cd "$W/horizon-wiiu-prepare" && cargo run -q --release --locked -- "$H/.local/horizon-client/26.3" "$PACKS/blocks.pack") \
+    > "$T/packs.txt" 2>&1 || { tail -5 "$T/packs.txt" >&2; fail "couldn't make them. All of it: $T/packs.txt"; }
+  rm -rf "$H/.local" # over 1 GB, and quickly made again
+}
+build() { # [demo | strict]
+  setup
+  step "Building the app"
+  [ "$1" = demo ] && export HORIZON_DEMO=1
+  (cd "$W/horizon-wiiu" && __CARGO_TESTS_ONLY_SRC_ROOT="$T/rust/library" cargo build --release --locked) || exit 1
+  python3 "$W/tools/espresso-atomics.py" "$REL.elf" && python3 "$W/tools/hide-home.py" "$REL.elf" "$1" \
+    && "$T/bin/cargo-wiiu" wiiu rpx "$REL.elf" > /dev/null && python3 "$W/tools/main-stack.py" "$REL.rpx" \
+    || fail "the program was built, but not made into an RPX"
 }
 
 case "$1" in
-check)
-  say() { if command -v "$2" > /dev/null 2>&1; then echo "ok       $1: $2"; else echo "missing  $1${2:+: $2} ($3)"; fi; }
-  say "Rust for the Wii U" "$CAFE_RUSTC" CAFE_RUSTC
-  say "cargo-wiiu" "$CARGO_WIIU" CARGO_WIIU
-  say "Cemu, to run it here" "$CEMU" CEMU
-  say "glslcompiler, to change shaders" "$GLSLCOMPILER" GLSLCOMPILER
-  for f in blocks.pack sounds.pack; do [ -f "$PACKS/$f" ] && echo "ok       $PACKS/$f" || echo "missing  $PACKS/$f (dev.sh packs)"; done
-  echo "sign-in  $([ -n "$HORIZON_MSA_CLIENT_ID" ] && echo "an app ID is built in" || echo "no app ID built in; config.txt can have one")" ;;
-packs)
-  from="${2:-$HORIZON_RESOURCES}"
-  [ -n "$from" ] || fail "which resources? dev.sh packs FOLDER, or set HORIZON_RESOURCES (docs/building.md)."
-  [ -d "$from" ] || fail "$from isn't a folder."
-  from=$(cd "$from" && pwd); mkdir -p "$PACKS" && PACKS=$(cd "$PACKS" && pwd)
-  cd "$W/horizon-wiiu-prepare" && cargo run --release -- "$from" "$PACKS/blocks.pack" ;;
-build)
-  need_rustc; need "$CARGO_WIIU" cargo-wiiu CARGO_WIIU
-  cd "$W/horizon-wiiu" || exit 1
-  [ "$2" = demo ] && export HORIZON_DEMO=1
-  RUSTC="$CAFE_RUSTC" cargo +nightly build --release --target powerpc-nintendo-cafe || exit 1
-  python3 "$W/tools/espresso-atomics.py" "$REL.elf" && python3 "$W/tools/hide-home.py" "$REL.elf" \
-    && "$CARGO_WIIU" wiiu rpx "$REL.elf" > /dev/null || fail "the program was built, but not made into an RPX"
-  echo "built $REL.rpx, $(($(wc -c < "$REL.rpx"))) bytes" ;;
+setup) setup ;;
+packs) setup; packs ;;
+build) build "$2"; echo "$REL.rpx" ;;
 package)
   # The packs are Mojang's files. A build for others goes into release/ and has none.
-  if [ "$2" = bare ]; then OUT="$W/release"; else OUT="$W/sdcard"; need_packs; fi
-  need_rustc
-  "$0" build || exit 1
+  if [ "$2" = bare ]; then OUT="$W/release"; else OUT="$W/sdcard"; setup; packs; fi
+  # (One for others mustn't have your name in it.)
+  if [ "$2" = bare ]; then build strict; else build; fi
+  step "Putting it together"
   SD="$OUT/wiiu"; mkdir -p "$SD/apps/horizon" "$SD/horizon"
   python3 "$W/package/art.py" "$W/package" || exit 1
-  "$CARGO_WIIU" wiiu wuhb "$REL.rpx" "$SD/apps/horizon/horizon.wuhb" --name Horizon --icon "$W/package/icon.png" \
-    --tv-image "$W/package/tv.png" --drc-image "$W/package/gamepad.png" || exit 1
+  "$T/bin/cargo-wiiu" wiiu wuhb "$REL.rpx" "$SD/apps/horizon/horizon.wuhb" --name Horizon --icon "$W/package/icon.png" \
+    --tv-image "$W/package/tv.png" --drc-image "$W/package/gamepad.png" > /dev/null || exit 1
   cp "$W/horizon-wiiu/src/config.txt" "$SD/horizon/" || exit 1
   [ "$2" = bare ] || cp "$PACKS/blocks.pack" "$PACKS/sounds.pack" "$SD/horizon/" || exit 1
   cp "$W/package/READ ME.txt" "$W/package/MICROSOFT SIGN-IN.txt" "$OUT/" || exit 1
-  CAFE_RUSTC="$CAFE_RUSTC" python3 "$W/tools/licenses.py" "$OUT/LICENSES.txt" || exit 1
-  [ "$2" = bare ] || echo "For your own console only: the packs in sdcard/ are made of Mojang's files." ;;
+  python3 "$W/tools/licenses.py" "$OUT/LICENSES.txt" "$RUST" || exit 1
+  if [ "$2" = bare ]; then echo "Done: $OUT"; else
+    echo "Done. Copy these two folders onto your SD card:"
+    echo "  sdcard/wiiu/apps/horizon   into the card's wiiu/apps"
+    echo "  sdcard/wiiu/horizon        into the card's wiiu"
+    echo "Don't replace the card's whole wiiu folder: Aroma is in it. Don't share the .pack files: they are Mojang's."
+  fi ;;
 shaders)
   need "$GLSLCOMPILER" "CafeGLSL's glslcompiler" GLSLCOMPILER
   for s in terrain:terrain dynamic:dynamic dynamic:dynamic_blocks hud:hud ui:ui; do
     "$GLSLCOMPILER" -vs "$W/shaders/${s%:*}.vert" -ps "$W/shaders/${s#*:}.frag" -o "$W/horizon-wiiu/src/${s#*:}.gsh" || exit 1
   done ;;
-card)
-  need_packs; mkdir -p "$CARD" || exit 1
-  cp "$PACKS/blocks.pack" "$PACKS/sounds.pack" "$CARD/" || exit 1
-  [ -f "$CARD/config.txt" ] || cp "$W/horizon-wiiu/src/config.txt" "$CARD/"
-  echo "$CARD is ready" ;;
 run)
   need "$CEMU" Cemu CEMU
   [ -f "$REL.rpx" ] || fail "nothing built yet: dev.sh build"
-  [ -f "$CARD/blocks.pack" ] || fail "no packs on Cemu's SD card: dev.sh card"
   pkill -x Cemu; sleep 1; rm -f "$LOG"
+  mkdir -p "$CARD" || exit 1
+  for f in blocks.pack sounds.pack; do
+    [ -f "$PACKS/$f" ] || [ -f "$CARD/$f" ] || fail "no $f yet: dev.sh packs"
+    [ ! -f "$PACKS/$f" ] || cmp -s "$PACKS/$f" "$CARD/$f" || cp "$PACKS/$f" "$CARD/" || exit 1
+  done
+  [ -f "$CARD/config.txt" ] || cp "$W/horizon-wiiu/src/config.txt" "$CARD/"
   # Cemu 2.6's recompiler gets some of our code wrong (comparisons made of carries), so things
   # break that work on a console; the interpreter is right. "run fast" is for timing only.
   mode=--force-interpreter; [ "$2" = fast ] && mode=
@@ -107,5 +154,5 @@ pad) # pad [ms] names...: plays the GamePad in a demo build (see main.rs)
   echo "$(date +%s)$$ $*" > "$CARD/pad.txt"; sleep 0.3 ;;
 log) grep -a -o '\[OSConsole\].*' "$LOG" | sed 's/\[OSConsole\] //' | grep -a -- "${2:-.}" ;;
 stop) pkill -x Cemu; echo stopped ;;
-*) sed -n 2,14p "$0" ;;
+*) sed -n 2,13p "$0" ;;
 esac

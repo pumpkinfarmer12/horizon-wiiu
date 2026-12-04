@@ -393,11 +393,6 @@ impl Game {
         self.pitch = (self.pitch + c.look_y * 2.0 * dt).clamp(-1.55, 1.55);
     }
 
-    /// The camera's eye, `t` of the way into the current tick.
-    pub fn eye(&self, t: f64) -> Option<[f32; 3]> {
-        self.player.as_ref().map(|p| p.eye(t).map(|v| v as f32))
-    }
-
     fn look_vector(&self) -> [f64; 3] {
         let (sy, cy) = (f64::from(self.yaw).sin(), f64::from(self.yaw).cos());
         let (sp, cp) = (f64::from(self.pitch).sin(), f64::from(self.pitch).cos());

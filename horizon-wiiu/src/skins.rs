@@ -57,7 +57,7 @@ pub fn start() -> Receiver<Fetched> {
     let (tx, jobs) = mpsc::channel::<(u8, String)>();
     let (out, fetched) = mpsc::channel();
     let _ = ASK.set(Mutex::new(Asked { slots: HashMap::new(), tx }));
-    let _ = std::thread::Builder::new().name("skins".into()).spawn(move || {
+    let _ = crate::sys::thread("skins").spawn(move || {
         crate::sys::place(crate::sys::Core::Workers, 24);
         for (slot, path) in jobs {
             // Wi-Fi isn't there for every one of them at the first try.

@@ -10,7 +10,7 @@ pub struct Counts {
     pub large_calls: usize,
     pub large_bytes: usize,
 }
-thread_local! { static COUNTS: Cell<Option<Counts>> = const { Cell::new(None) }; }
+horizon_atomic::thread_local! { static COUNTS: Cell<Option<Counts>> = const { Cell::new(None) }; }
 fn record(size: usize) {
     let _ = COUNTS.try_with(|cell| {
         if let Some(mut counts) = cell.get() {

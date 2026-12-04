@@ -31,7 +31,7 @@ pub use hash::{Names, NoNames};
 /// Real items stay far below it (a survival bundle holds bundles about 16 deep at most).
 const MAX_NESTING: u32 = 64;
 
-thread_local! {
+horizon_atomic::thread_local! {
     static NESTING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 

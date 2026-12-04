@@ -302,7 +302,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let told = args.next().or_else(|| std::env::var("HORIZON_RESOURCES").ok()).filter(|p| !p.is_empty());
     let Some(resources) = told.map(PathBuf::from) else {
-        eprintln!("usage: horizon-wiiu-prepare RESOURCES_DIR [OUT_FILE]   (or set HORIZON_RESOURCES; see docs/building.md)");
+        eprintln!("usage: horizon-wiiu-prepare RESOURCES_DIR [OUT_FILE]   (dev.sh packs does all of it)");
         std::process::exit(2);
     };
     let out = args.next().map(PathBuf::from).unwrap_or_else(|| here.join("../packs/blocks.pack"));

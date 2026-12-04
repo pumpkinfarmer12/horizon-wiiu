@@ -134,7 +134,7 @@ impl Teleport {
     }
 }
 
-thread_local! {
+horizon_atomic::thread_local! {
     /// The client's ids while [`ClientSession::older_layout_down`] runs: its steps re-read payloads already in them.
     static CLIENT_IDS: Cell<Option<&'static Ids>> = const { Cell::new(None) };
 }

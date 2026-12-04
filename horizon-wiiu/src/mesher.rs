@@ -99,10 +99,9 @@ pub fn start(rx: Receiver<ToMesher>, tx: Sender<FromMesher>, eye: Arc<Mutex<[f32
     let shared = Arc::new((Mutex::new(Work::default()), Condvar::new()));
     for n in 0..WORKERS {
         let (shared, world, tx, models) = (shared.clone(), world.clone(), tx.clone(), models.clone());
-        std::thread::Builder::new().name(format!("mesher {n}")).spawn(move || work(&shared, &world, &tx, models)).unwrap();
+        crate::sys::thread(&format!("mesher {n}")).spawn(move || work(&shared, &world, &tx, models)).unwrap();
     }
-    std::thread::Builder::new()
-        .name("keeper".into())
+    crate::sys::thread("keeper")
         .spawn(move || Keeper { work: shared, world, tx, eye, view_distance, serial: 0, seen: Vec::new() }.run(&rx))
         .unwrap();
 }

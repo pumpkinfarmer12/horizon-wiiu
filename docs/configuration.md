@@ -22,16 +22,15 @@ serial number, but treat it like a password.
 
 ## When building: environment variables
 
-`dev.sh` takes these from the environment, or else from `.env`. Copy [`.env.example`](../.env.example) to `.env` for
+`build.sh` and `dev.sh` take these from the environment, or else from `.env`. Copy [`.env.example`](../.env.example) to `.env` for
 that; git ignores `.env`. None is required.
 
 | Name | Meaning | Without it |
 | --- | --- | --- |
 | `HORIZON_MSA_CLIENT_ID` | The app ID to build in | none: no sign-in, unless `config.txt` has an ID |
-| `HORIZON_RESOURCES` | What `horizon-prepare` wrote | give the folder to `dev.sh packs` |
+| `HORIZON_MINECRAFT_DIR` | The folder of your Minecraft | the official launcher's usual place |
 | `PACKS` | Where the packs are | `packs/` |
-| `CAFE_RUSTC` | The Wii U toolchain's `rustc` | rustup's toolchain `cafe` |
-| `CARGO_WIIU`, `GLSLCOMPILER` | These programs | looked for on the `PATH` |
+| `GLSLCOMPILER` | CafeGLSL's compiler, for changing shaders | looked for on the `PATH` |
 | `CEMU`, `CEMU_DATA` | The emulator, and its folder with `log.txt` and `sdcard/` | the usual places |
 
 ## Microsoft sign-in
