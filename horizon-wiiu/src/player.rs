@@ -246,6 +246,8 @@ pub struct Player {
     pub gliding: bool,
     /// A rocket pushes.
     pub pushed: bool,
+    /// Ticks a riptide's spin still has.
+    pub spin: u8,
     /// How high the eye is, a tick ago and now.
     eye: [f64; 2],
     pub gifts: Gifts,
@@ -297,6 +299,7 @@ impl Player {
             swimming: false,
             gliding: false,
             pushed: false,
+            spin: 0,
             eye: [EYE; 2],
             gifts: Gifts::default(),
             minor: false,
@@ -346,7 +349,7 @@ impl Player {
         if self.width != WIDTH {
             return;
         }
-        let wanted = if self.swimming || self.gliding { LOW } else if self.sneaking { SNEAK_HEIGHT } else { HEIGHT };
+        let wanted = if self.swimming || self.gliding || self.spin > 0 { LOW } else if self.sneaking { SNEAK_HEIGHT } else { HEIGHT };
         let mut tall = wanted;
         if !self.no_clip {
             for h in [wanted, SNEAK_HEIGHT, LOW] {
@@ -375,6 +378,16 @@ impl Player {
         let can = !self.on_ground && !self.flying && !self.in_water && !self.gliding && !self.no_clip;
         self.gliding |= can;
         can
+    }
+
+    /// TridentItem.releaseUsing: a riptide throws its bearer.
+    pub fn riptide(&mut self, strength: f64, world: &World, blocks: &Blocks) {
+        let look = self.look();
+        self.vel = std::array::from_fn(|i| self.vel[i] + look[i] * strength);
+        self.spin = 20;
+        if self.on_ground {
+            self.move_by([0.0, f64::from(1.199_999_9f32), 0.0], world, blocks);
+        }
     }
 
     /// LivingEntity.updateFallFlyingMovement.
@@ -709,6 +722,7 @@ impl Player {
         let before = self.pos;
         self.travel(&input, fluid, world, blocks);
         self.touch(world, blocks, models);
+        self.spin = if self.horizontal_collision { 0 } else { self.spin.saturating_sub(1) };
         if person && self.gifts.auto_jump {
             let m = [self.pos[0] - before[0], self.pos[2] - before[2]];
             self.hop = self.on_ground && !self.sneaking && (input.forward != 0.0 || input.strafe != 0.0) && self.steps_up(before, m, world, blocks);

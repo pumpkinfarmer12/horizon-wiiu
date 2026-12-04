@@ -131,6 +131,9 @@ pub enum FromNet {
     Dialog(Option<Tag>),
     /// Something the game itself handles: slots and screens, health, experience, chat.
     Packet(Box<play::Clientbound>),
+    /// What can be commanded here, and what the server says a command can go on with.
+    Commands(Arc<play::Commands>),
+    Suggestions(Vec<u8>),
     /// How each kind of message is shown (minecraft:chat_type).
     ChatTypes(Vec<(String, Option<Tag>)>),
     /// In play: where to send, who the player is to this server, their entity id and game mode.
@@ -465,9 +468,10 @@ fn configure(c: &mut Split, registries: &mut Registries, session: &mut Session, 
                 continue;
             }
             configuration::Clientbound::UpdateTags(p) => {
-                for r in p.registries.into_iter().filter(|r| r.registry == "minecraft:dialog") {
-                    registries.dialogs.tags = r.tags.into_iter().map(|t| (t.name, t.ids)).collect();
+                for r in p.registries.iter().filter(|r| r.registry == "minecraft:dialog") {
+                    registries.dialogs.tags = r.tags.iter().map(|t| (t.name.clone(), t.ids.clone())).collect();
                 }
+                let _ = status.send(FromNet::Packet(Box::new(play::Clientbound::UpdateTags(p))));
                 continue;
             }
             configuration::Clientbound::ServerLinks(p) => {
@@ -773,13 +777,22 @@ fn play(c: &mut Split, who: &(String, u128), known: &Known, entities: &Entities,
                 None
             }
             cb::COMMANDS => {
-                if let Some(t) = &talk {
-                    let _ = t.send(Word::Commands(body));
+                if let Ok(play::Clientbound::Commands(tree)) = play::Clientbound::decode(id, &body) {
+                    let tree = Arc::new(tree);
+                    if let Some(t) = &talk {
+                        let _ = t.send(Word::Commands(tree.clone()));
+                    }
+                    let _ = status.send(FromNet::Commands(tree));
                 }
+                None
+            }
+            cb::COMMAND_SUGGESTIONS => {
+                let _ = status.send(FromNet::Suggestions(body));
                 None
             }
             cb::SET_ENTITY_MOTION
             | cb::WAYPOINT
+            | cb::CUSTOM_CHAT_COMPLETIONS
             | cb::PLAYER_ROTATION
             | cb::COOLDOWN
             | cb::STOP_SOUND
@@ -822,6 +835,10 @@ fn play(c: &mut Split, who: &(String, u128), known: &Known, entities: &Entities,
             | cb::UPDATE_ADVANCEMENTS
             | cb::AWARD_STATS
             | cb::RECIPE_BOOK_ADD
+            | cb::RECIPE_BOOK_REMOVE
+            | cb::RECIPE_BOOK_SETTINGS
+            | cb::PLACE_GHOST_RECIPE
+            | cb::UPDATE_TAGS
             | cb::INITIALIZE_BORDER
             | cb::SET_BORDER_CENTER
             | cb::SET_BORDER_LERP_SIZE

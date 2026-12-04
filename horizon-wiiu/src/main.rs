@@ -11,11 +11,13 @@
 mod account;
 mod ambience;
 mod advance;
+mod aim;
 mod beasts;
 mod book;
 mod border;
 mod clicks;
 mod controls;
+mod cookbook;
 mod dialog;
 mod draw;
 mod entities;
@@ -50,6 +52,7 @@ mod stats;
 mod sky;
 mod sound;
 mod station;
+mod suggest;
 mod sys;
 mod talk;
 mod terrain;
@@ -207,7 +210,7 @@ fn touch(s: &vpad::Status) -> Option<(f32, f32)> {
 /// Built with `HORIZON_DEMO=1`, the GamePad is played from `pad.txt` on the SD card, for testing
 /// without a controller (`dev.sh pad`). It holds a number, a time in milliseconds and what to hold
 /// for that long: button names, `lx=`, `ly=`, `rx=`, `ry=` for the sticks, `touch=x,y` in GUI
-/// pixels, `say=` for something to say (with _ for spaces). A new number makes it count again.
+/// pixels, `say=` for something to say (with _ for spaces), `type=` for what a keyboard has in it. A new number makes it count again.
 const DEMO: bool = option_env!("HORIZON_DEMO").is_some();
 
 #[derive(Default)]
@@ -217,6 +220,7 @@ struct Script {
     looked: Option<Instant>,
     held: vpad::Status,
     say: Option<String>,
+    typed: Option<String>,
 }
 
 impl Script {
@@ -245,6 +249,7 @@ impl Script {
                         Some(("rx", v)) => self.held.right_stick.x = stick(v),
                         Some(("ry", v)) => self.held.right_stick.y = stick(v),
                         Some(("say", v)) => self.say = Some(v.replace('_', " ")),
+                        Some(("type", v)) => self.typed = Some(v.replace('_', " ")),
                         Some(("touch", v)) => touch = v.split_once(',').map(|(x, y)| (stick(x), stick(y))),
                         _ => {
                             button = match w {
@@ -532,7 +537,7 @@ fn main() {
             }
         }
 
-        if DEMO && script.held.trigger.contains(vpad::Button::STICK_R) {
+        if DEMO && script.held.trigger.contains(vpad::Button::STICK_R) && script.held.hold.contains(vpad::Button::MINUS) {
             home_button(script.held.hold.contains(vpad::Button::ZL));
         }
         parts.start();
@@ -627,6 +632,8 @@ fn main() {
                 }
                 net::FromNet::Dialog(Some(d)) => sheets.show(&d),
                 net::FromNet::Dialog(None) => sheets.taken_back(),
+                net::FromNet::Commands(tree) => game.suggest.tree = Some(tree),
+                net::FromNet::Suggestions(body) => game.suggest.answer(&body),
                 net::FromNet::ChatTypes(types) => game.overlay.chat_types = types,
                 net::FromNet::Joined { outbox, talk, me, entity_id, game_mode, hardcore, asks } => {
                     (playing, menu_open) = (true, false);
@@ -745,6 +752,13 @@ fn main() {
         let mut busy_with = true;
         let click = || sound::Cue { what: sound::What::Named("ui.button.click".into()), at: None, volume: 0.25, pitch: 1.0, source: 10 };
         if let Some((keyboard, what)) = &mut typing {
+            if let Some(text) = script.typed.take() {
+                keyboard.text = text;
+            }
+            if matches!(what, Typing::Chat) {
+                game.help(&keyboard.text);
+                keyboard.aid(&game.suggest.aid);
+            }
             match keyboard.input(&now_controls) {
                 keyboard::Typed::More => {}
                 keyboard::Typed::Cancelled => {
@@ -905,11 +919,17 @@ fn main() {
             front.show(Page::Pause);
             menu_open = true;
             game.stop_playing();
+        } else if let Some(text) = game.screens.seeks.take() {
+            typing = Some((keyboard::Keyboard::new("Search recipes", &text, 50), Typing::Search));
+        } else if now_controls.minus && game.turn_book() {
         } else if now_controls.minus && game.screens.searching().is_some() {
             let text = game.screens.searching().unwrap_or("").to_string();
             typing = Some((keyboard::Keyboard::new("Search Items", &text, 40), Typing::Search));
         } else if now_controls.chat && !game.screens.is_open() {
-            typing = Some((keyboard::Keyboard::new("Chat (a command starts with /)", "", 256), Typing::Chat));
+            let mut k = keyboard::Keyboard::new("Chat (a command starts with /)", "", 256);
+            k.said = Some(game.suggest.said.clone());
+            game.suggest.forget();
+            typing = Some((k, Typing::Chat));
             game.stop_playing();
         } else if now_controls.quick && !game.screens.is_open() && sheets.open_quick() {
             game.stop_playing();
@@ -955,6 +975,10 @@ fn main() {
             let open = w.light_at(c[0], c[1], c[2]).map_or(0.0, |(s, _)| ((f32::from(s) - 8.0) / 7.0).clamp(0.0, 1.0));
             let falls = if here.as_ref().is_some_and(|b: &pack::Biome| b.falls > 0) { 1.0 } else { 0.5 };
             seeing.rain += (rain[0] * open * falls - seeing.rain) * 0.2;
+            // Level.isRainingAt, for the player's feet and head.
+            game.rained_on = rain[0] > 0.2
+                && here.as_ref().is_some_and(|b: &pack::Biome| b.falls == 1)
+                && game.player.as_ref().is_some_and(|p| [0.0, p.height].iter().any(|h| w.light_at(p.pos[0].floor() as i32, (p.pos[1] + h).floor() as i32, p.pos[2].floor() as i32).is_some_and(|l| l.0 == 15)));
             let (boss_dark, _) = game.overlay.boss_weather();
             seeing.boss = (seeing.boss + if boss_dark { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
             seeing.dark = match game.overlay.effects.get(&overlay::effect::DARKNESS) {
@@ -1126,7 +1150,7 @@ fn main() {
                     arm(true, &under, &mut draw);
                     paper.held(map, &space.mul(&place), lit, &mut draw);
                 } else if let Some(id) = game.shown(1) {
-                    let place = space.mul(&game.hand.item_off(t, game.use_pose(1)));
+                    let place = space.mul(&game.hand.item(t, game.use_pose(1), game.held(1), true));
                     things::item(&mut draw, &uses, &models, &moving_now, id, things::Where::OwnLeft, &place, &turn, lit);
                 }
                 match game.shown(0) {
@@ -1145,7 +1169,7 @@ fn main() {
                         paper.held(map, &space.mul(&place), lit, &mut draw);
                     }
                     Some(id) => {
-                        let place = space.mul(&game.hand.item(t, game.use_pose(0)));
+                        let place = space.mul(&game.hand.item(t, game.use_pose(0), game.held(0), false));
                         things::item(&mut draw, &uses, &models, &moving_now, id, things::Where::Own, &place, &turn, lit);
                     }
                     None => arm(false, &game.hand.arm(t), &mut draw),

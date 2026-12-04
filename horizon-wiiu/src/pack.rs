@@ -6,7 +6,7 @@
 //! Layout (big-endian); the builder's `main.rs` writes it in the same order this reads it:
 //!
 //! ```text
-//! "HZWB", version u32 (11), states u32, layers u32, size u32 (16), mips u32
+//! "HZWB", version u32 (12), states u32, layers u32, size u32 (16), mips u32
 //! textures [u16]: water still and flowing, lava still and flowing, the ten cracks
 //! states × 16 bytes: kind, tint, group u16, fluid, parts u8, first part number u32, whether the
 //!   parts are alternatives u8, how it stands off the middle u8, its crumbs' texture u16, its
@@ -31,7 +31,7 @@ use crate::math::Place;
 use crate::pictures::Recipe;
 
 pub const PATH: &str = "/vol/external01/wiiu/horizon/blocks.pack";
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 const STATE_BYTES: usize = 16;
 const QUAD_BYTES: usize = 38;
 
@@ -609,6 +609,8 @@ pub struct EntityType {
     pub slots: Vec<(u8, u8)>,
     /// Who it is among the wardrobe's wearers, 255 for nobody: grown and as a baby, or wide and slim.
     pub wears: [u8; 2],
+    /// What it eats, by items' numbers, in order.
+    pub food: Vec<u16>,
     pub grown: Vec<Layer>,
     pub baby: Vec<Layer>,
 }
@@ -1019,6 +1021,8 @@ impl Pack {
         for _ in 0..r.u32()? {
             let e = r.take(9)?;
             let name = r.name()?;
+            let n = r.take(1)?[0] as usize;
+            let food = r.take(n * 2)?.chunks_exact(2).map(|b| be16(b, 0)).collect();
             let stands = r.take(1)?[0];
             let start = r.take(4)?.try_into().unwrap();
             let n = r.take(1)?[0] as usize;
@@ -1041,6 +1045,7 @@ impl Pack {
                     .collect()
             };
             entities.push(EntityType {
+                food,
                 name,
                 width: f32::from_bits(be32(e, 0)),
                 height: f32::from_bits(be32(e, 4)),

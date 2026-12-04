@@ -92,6 +92,10 @@ pub fn client_tick(m: &mut Mob, game_time: i64, events: &mut Vec<MobEvent>) {
 /// `handleEntityEvent` of the mob types that start animations by an event
 /// (`ClientboundEntityEventPacket` for a mob of a client).
 pub fn entity_event(m: &mut Mob, event: u8) {
+    // LivingEntity.onKineticHit.
+    if event == 2 && m.extra.met > 10 {
+        m.extra.met = 0;
+    }
     if m.species() == Species::Armadillo {
         armadillo::entity_event(m, event);
     }

@@ -310,7 +310,7 @@ fn ride(mobs: &mut Mobs, id: i32, e: &Entity, ty: &EntityType, p: [f32; 3], yaw:
         mobs::block(r.block, &in_it, light, t, draw);
     } else if let Some(item) = own.and_then(|o| t.items.iter().position(|i| i.key == o.0)) {
         let mut place = in_it.mul(&Place::moved(0.5, 0.5, 0.5));
-        let mut light = light;
+        let mut flashes = false;
         if let Some(f) = r.fuse {
             // TntMinecartRenderer: it swells, and flashes.
             let left = f as f32 - part + 1.0;
@@ -318,11 +318,12 @@ fn ride(mobs: &mut Mobs, id: i32, e: &Entity, ty: &EntityType, p: [f32; 3], yaw:
                 let s = 1.0 + (1.0 - left / 10.0).clamp(0.0, 1.0).powi(4) * 0.3;
                 place = place.mul(&Place::scaled(s, s, s));
             }
-            if f / 5 % 2 == 0 {
-                light = [2.0; 3];
-            }
+            flashes = f / 5 % 2 == 0;
         }
         things::item(draw, t.items, t.models, t.moving, item as i32, things::Where::Plain, &place, &Place::HERE, light);
+        if flashes {
+            crate::entities::whitened(&place.mul(&Place::moved(-0.5, -0.5, -0.5)), scene, draw);
+        }
     }
     mobs::still(body, &Place::all(&[base, Place::scaled(-1.0, -1.0, 1.0), pixels]), &Paint::lit(light), Some(t.eye), draw);
 }

@@ -1,6 +1,8 @@
 //! The player's own hand: how it swings, sways with the view, dips when the item changes and bobs
 //! with the walk (ItemInHandRenderer, ClientAvatarState and GameRenderer, through Horizon's ports).
 
+use horizon_mobs::spear::{self, Kinetic};
+
 use crate::math::Place;
 
 /// How an item in use is held.
@@ -14,8 +16,28 @@ pub enum Using {
     /// A trident, a crossbow: ticks drawn.
     Spear(f32),
     Crossbow(f32),
+    /// A spear held out: ticks.
+    Lance(f32),
+    /// A riptide spins its bearer.
+    Spin,
     /// Held up some other way.
     Other,
+}
+
+/// How the arm moves: whose, whether it is a jab, and for how many ticks (`LivingEntity.SwingDescription`).
+#[derive(Clone, Copy, PartialEq)]
+pub struct Swing {
+    pub off: bool,
+    pub stab: bool,
+    pub takes: i32,
+}
+
+/// What is in a hand, as far as how it is held goes.
+#[derive(Clone, Copy, Default)]
+pub struct Held {
+    pub spear: Option<Kinetic>,
+    /// A crossbow that is loaded.
+    pub loaded: bool,
 }
 
 #[derive(Default)]
@@ -23,12 +45,16 @@ pub struct Hand {
     height: [f32; 2],
     /// The item shown: it changes while the hand is down.
     pub shown: Option<i32>,
-    /// Ticks into a swing.
-    swing: Option<i32>,
+    /// A swing, and ticks into it.
+    swing: Option<(Swing, i32)>,
     along: [f32; 2],
-    /// Ticks since the last blow.
+    began: bool,
+    /// Ticks since the last blow, and since the last that hit nothing (the hand dips).
     rest: f32,
+    still: f32,
     held: Option<i32>,
+    /// Ticks since a spear held out last met somebody.
+    met: f32,
     /// The other hand's item, and how far up it is.
     pub shown_off: Option<i32>,
     height_off: [f32; 2],
@@ -45,9 +71,6 @@ pub struct Hand {
 fn between(a: [f32; 2], t: f32) -> f32 {
     a[0] + (a[1] - a[0]) * t
 }
-
-/// How long a swing takes, in ticks.
-const SWING: i32 = 6;
 
 /// renderPlayerArm. `f`: 1 on the right, -1 on the left.
 fn arm(low: f32, a: f32, f: f32) -> Place {
@@ -66,21 +89,38 @@ fn arm(low: f32, a: f32, f: f32) -> Place {
 }
 
 impl Hand {
-    pub fn swing(&mut self) {
-        // A new swing cuts in halfway through the last.
-        if self.swing.is_none_or(|t| t >= SWING / 2 || t < 0) {
-            self.swing = Some(-1);
+    /// LivingEntity.SwingState.startIfAble.
+    pub fn swing(&mut self, s: Swing) {
+        if self.swing.is_some_and(|(old, t)| t > 0 && t <= old.takes / 2) {
+            return;
         }
+        if self.swing.map(|o| o.0) != Some(s) {
+            self.along = [0.0; 2];
+        }
+        self.swing = Some((s, 0));
+        self.began = true;
     }
 
-    /// Whether a swing has just begun.
-    pub fn struck_now(&self) -> bool {
-        self.swing == Some(-1)
+    /// The swing that has just begun, once.
+    pub fn struck_now(&mut self) -> Option<Swing> {
+        self.swing.filter(|_| std::mem::take(&mut self.began)).map(|s| s.0)
+    }
+
+    /// A spear held out has met somebody.
+    pub fn meets(&mut self) -> bool {
+        let new = self.met > 10.0;
+        if new {
+            self.met = 0.0;
+        }
+        new
     }
 
     /// A blow: the next is weaker until the hand has rested.
-    pub fn struck(&mut self) {
+    pub fn struck(&mut self, nothing: bool) {
         self.rest = 0.0;
+        if nothing {
+            self.still = 0.0;
+        }
     }
 
     /// The item was used up or placed: the hand dips.
@@ -98,25 +138,27 @@ impl Hand {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn tick(&mut self, held: Option<i32>, off: Option<i32>, speed: f32, velocity: [f64; 3], moved: f64, on_ground: bool, view: [f32; 2]) {
+    pub fn tick(&mut self, held: Option<i32>, off: Option<i32>, speed: f32, velocity: [f64; 3], moved: f64, on_ground: bool, view: [f32; 2], busy: bool) {
         self.rest += 1.0;
+        self.still += 1.0;
         if held != self.held {
             self.held = held;
-            self.rest = 0.0;
+            (self.rest, self.still) = (0.0, 0.0);
         }
+        self.met += 1.0;
         self.along[0] = self.along[1];
-        self.swing = self.swing.map(|t| t + 1).filter(|t| *t < SWING);
-        self.along[1] = self.swing.map_or(0.0, |t| t as f32 / SWING as f32);
+        self.along[1] = self.swing.map_or(0.0, |(s, t)| if t > s.takes { 0.0 } else { (t as f32 / s.takes.max(1) as f32).min(1.0) });
+        self.swing = self.swing.map(|(s, t)| (s, t + 1)).filter(|(s, t)| *t <= s.takes + 1);
         // Up to where the blow's strength says, down while the item changes.
         self.height[0] = self.height[1];
-        let strength = self.ready(speed, 1.0);
-        let goal = if self.shown == held { strength * strength * strength } else { 0.0 };
+        let strength = ((self.still + 1.0) * speed / 20.0).clamp(0.0, 1.0);
+        let goal = if self.shown == held && !busy { strength * strength * strength } else { 0.0 };
         self.height[1] += (goal - self.height[1]).clamp(-0.4, 0.4);
-        if self.height[1] < 0.1 {
+        if self.height[1] < 0.1 && !busy {
             self.shown = held;
         }
         self.height_off[0] = self.height_off[1];
-        let goal = if self.shown_off == off { 1.0 } else { 0.0 };
+        let goal = if self.shown_off == off && !busy { 1.0 } else { 0.0 };
         self.height_off[1] += f32::clamp(goal - self.height_off[1], -0.4, 0.4);
         if self.height_off[1] < 0.1 {
             self.shown_off = off;
@@ -162,13 +204,13 @@ impl Hand {
 
     /// Where the empty arm is (renderPlayerArm).
     pub fn arm(&self, t: f32) -> Place {
-        arm(1.0 - between(self.height, t), between(self.along, t).max(0.0), 1.0)
+        arm(1.0 - between(self.height, t), self.blow(false, t), 1.0)
     }
 
     /// Where a map held in both hands is, and both arms, right and left (renderTwoHandedMap).
     /// `pitch`: how far down the player looks, in degrees.
     pub fn map(&self, t: f32, pitch: f32) -> (Place, [Place; 2]) {
-        let (low, a) = (1.0 - between(self.height, t), between(self.along, t).max(0.0));
+        let (low, a) = (1.0 - between(self.height, t), self.blow(false, t));
         let pi = core::f32::consts::PI;
         let tilt = (1.0 - pitch / 45.0 + 0.1).clamp(0.0, 1.0);
         let tilt = 0.5 - (tilt * pi).cos() * 0.5;
@@ -184,7 +226,7 @@ impl Hand {
     /// Where a map held in one hand is, and its arm (renderOneHandedMap).
     pub fn small_map(&self, t: f32, left: bool) -> (Place, Place) {
         let height = if left { self.height_off } else { self.height };
-        let (low, a) = (1.0 - between(height, t), if left { 0.0 } else { between(self.along, t).max(0.0) });
+        let (low, a) = (1.0 - between(height, t), self.blow(left, t));
         let (f, pi) = (if left { -1.0 } else { 1.0 }, core::f32::consts::PI);
         let (root, over) = (a.sqrt(), Place::moved(f * 0.125, -0.125, 0.0));
         let x = (root * pi).sin();
@@ -198,18 +240,25 @@ impl Hand {
         (map, Place::all(&[over, Place::turned(2, f * 10.0), arm(low, a, f)]))
     }
 
-    /// Where the item in the hand is, before its own pose (submitArmWithItem).
-    pub fn item(&self, t: f32, using: Using) -> Place {
-        self.place(1.0 - between(self.height, t), between(self.along, t).max(0.0), t, using)
+    /// How far a hand is into a swing: one begun anew goes on from there.
+    fn blow(&self, off: bool, t: f32) -> f32 {
+        if self.swing.is_some_and(|s| s.0.off != off) || self.swing.is_none() && self.along == [0.0; 2] {
+            return 0.0;
+        }
+        let [a, b] = self.along;
+        let v = between([a, if b < a { b + 1.0 } else { b }], t);
+        if v >= 1.0 { v - 1.0 } else { v }
     }
 
-    /// The same for the other hand, mirrored.
-    pub fn item_off(&self, t: f32, using: Using) -> Place {
+    /// Where the item in a hand is, before its own pose (submitArmWithItem).
+    pub fn item(&self, t: f32, using: Using, held: Held, left: bool) -> Place {
+        let height = if left { self.height_off } else { self.height };
+        let place = self.place((1.0 - between(height, t)) * if held.spear.is_some() { 1.95 } else { 1.0 }, self.blow(left, t), t, using, held);
         let mirror = Place::scaled(-1.0, 1.0, 1.0);
-        Place::all(&[mirror, self.place(1.0 - between(self.height_off, t), 0.0, t, using), mirror])
+        if left { Place::all(&[mirror, place, mirror]) } else { place }
     }
 
-    fn place(&self, low: f32, a: f32, t: f32, using: Using) -> Place {
+    fn place(&self, low: f32, a: f32, t: f32, using: Using, held: Held) -> Place {
         let pi = core::f32::consts::PI;
         let at = |low: f32| Place::moved(0.56, -0.52 - low * 0.6, -0.72);
         match using {
@@ -263,9 +312,17 @@ impl Hand {
                     Place::turned(1, -45.0),
                 ])
             }
+            Using::Lance(ticks) => match &held.spear {
+                Some(k) => Place::all(&[at(0.0), spear::first_person_use(k, self.met + t, ticks, true).into()]),
+                None => at(0.0),
+            },
+            Using::Spin => Place::all(&[at(low), Place::moved(-0.4, 0.8, 0.3), Place::turned(1, 65.0), Place::turned(2, -85.0)]),
             Using::Other => at(0.0),
+            Using::No if held.spear.is_some() && self.swing.is_some_and(|s| s.0.stab) => Place::all(&[at(low), spear::first_person_attack(a, true).into()]),
             Using::No => {
                 let root = a.sqrt();
+                // A loaded crossbow is held to the middle.
+                let aside = if held.loaded && a < 0.001 { Place::all(&[Place::moved(-0.641_864, 0.0, 0.0), Place::turned(1, 10.0)]) } else { Place::HERE };
                 Place::all(&[
                     at(low),
                     Place::moved(-0.4 * (root * pi).sin(), 0.2 * (root * pi * 2.0).sin(), -0.2 * (a * pi).sin()),
@@ -273,6 +330,7 @@ impl Hand {
                     Place::turned(2, (root * pi).sin() * -20.0),
                     Place::turned(0, (root * pi).sin() * -80.0),
                     Place::turned(1, -45.0),
+                    aside,
                 ])
             }
         }

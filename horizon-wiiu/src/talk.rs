@@ -19,8 +19,8 @@ pub enum Word {
     /// Somebody's message: what it was signed with, and those its sender had seen.
     Heard(Option<Vec<u8>>, Vec<(i32, Option<Vec<u8>>)>),
     Deleted((i32, Option<Vec<u8>>)),
-    /// The server's commands, as they came.
-    Commands(Vec<u8>),
+    /// The server's commands.
+    Commands(Arc<play::Commands>),
 }
 
 struct Talk {
@@ -30,7 +30,7 @@ struct Talk {
     signer: Option<(Arc<Keys>, Encoder)>,
     seen: LastSeenTracker,
     cache: SignatureCache,
-    commands: Option<play::Commands>,
+    commands: Option<Arc<play::Commands>>,
     /// When something was said last.
     last: i64,
 }
@@ -114,12 +114,7 @@ impl Talk {
                 }
             }
             // Nothing is signed where nobody checks who it is.
-            Word::Commands(body) if self.checks => {
-                if let Ok(play::Clientbound::Commands(c)) = play::Clientbound::decode(horizon_protocol::ids::play::clientbound::COMMANDS, &body) {
-                    self.commands = Some(c);
-                }
-            }
-            Word::Commands(_) => {}
+            Word::Commands(c) => self.commands = Some(c).filter(|_| self.checks),
         }
     }
 
@@ -161,7 +156,7 @@ fn arguments(c: &play::Commands, command: &str) -> Vec<(String, String)> {
 }
 
 /// How long the first word is: what is in quotes or brackets belongs together.
-fn word(text: &str) -> usize {
+pub fn word(text: &str) -> usize {
     let (mut quote, mut deep, mut skip) = (None, 0, false);
     for (i, ch) in text.char_indices() {
         match (quote, ch) {

@@ -9,9 +9,10 @@ use std::time::Instant;
 use horizon_protocol::item::{Component, Stack, component};
 use horizon_protocol::packets::play;
 
+use crate::cookbook::{self, Cookbook, Leaf};
 use crate::clicks::{self, Clicks, Input, OUTSIDE};
 use crate::pack::{Item, Tab, TabKind};
-use crate::station::{self, Cuts, Pressed, Station};
+use crate::station::{self, Act, Cuts, Pressed, Station};
 use crate::text::{Words, rich};
 use crate::ui::{self, Canvas, HEIGHT, INK, WHITE, WIDTH};
 
@@ -199,8 +200,14 @@ impl Menu {
         })
     }
 
-    fn corner(&self) -> (f32, f32) {
-        (((WIDTH - self.size.0) / 2.0).floor(), ((HEIGHT - self.size.1) / 2.0).floor())
+    /// How the recipe book goes with it.
+    fn book(&self) -> Option<cookbook::Use> {
+        Some(match self.kind {
+            Kind::Own => cookbook::Use { book: 0, grid: (2, 2), toggle: (104.0, 61.0) },
+            Kind::Crafting => cookbook::Use { book: 0, grid: (3, 3), toggle: (5.0, 34.0) },
+            Kind::Furnace(name) => cookbook::Use { book: ["furnace", "blast_furnace", "smoker"].iter().position(|n| *n == name)? + 1, grid: (1, 1), toggle: (20.0, 34.0) },
+            _ => return None,
+        })
     }
 }
 
@@ -267,11 +274,17 @@ pub struct Screens {
     last: Option<(usize, Instant)>,
     /// A finger or the stylus: where it is, the slot it came down on, and whether it took from it.
     finger: Option<((f32, f32), Option<usize>, bool)>,
+    pub book: Cookbook,
+    /// What to look for in it is to be typed, starting from this.
+    pub seeks: Option<String>,
+    /// It was just opened: the cursor goes to its first recipe.
+    enters: bool,
+    started: Instant,
 }
 
 impl Screens {
     pub fn new(tabs: Vec<Tab>, items: Arc<Vec<Item>>, names: Arc<Vec<String>>) -> Screens {
-        Screens { own: Menu::new(0, Kind::Own, String::new()), other: None, showing_own: false, creative: None, last_tab: 0, carried: None, cursor: HOTBAR, tabs, items, cuts: Vec::new(), names, asks: None, from_creative: false, pointer: None, last: None, finger: None }
+        Screens { own: Menu::new(0, Kind::Own, String::new()), other: None, showing_own: false, creative: None, last_tab: 0, carried: None, cursor: HOTBAR, tabs, items, cuts: Vec::new(), names, asks: None, from_creative: false, pointer: None, last: None, finger: None, book: Cookbook::default(), seeks: None, enters: false, started: Instant::now() }
     }
 
     /// Forgets everything (a connection is over).
@@ -290,6 +303,9 @@ impl Screens {
 
     /// Takes what the server says about slots and screens.
     pub fn packet(&mut self, p: play::Clientbound, words: &Words) {
+        if self.book.packet(&p) {
+            return;
+        }
         match p {
             play::Clientbound::ContainerSetContent(p) => {
                 let slots: Vec<Slot> = p.items.iter().map(slot).collect();
@@ -424,6 +440,43 @@ impl Screens {
         Some(play::Serverbound::ContainerClose(play::ContainerClose { container: id }))
     }
 
+    /// The recipe book, where this screen has one.
+    fn book_here(&self) -> Option<cookbook::Use> {
+        // CreativeModeInventoryScreen has none.
+        self.menu().book().filter(|_| self.creative.is_none() && !self.from_creative)
+    }
+
+    fn book_open(&self) -> Option<cookbook::Use> {
+        self.book_here().filter(|b| self.book.is_open(*b))
+    }
+
+    /// The corner of a screen: aside, if the recipe book is open.
+    fn corner_of(&self, m: &Menu) -> (f32, f32) {
+        let x = if self.book_open().is_some() { 177.0 + (WIDTH - m.size.0 - 200.0) / 2.0 } else { (WIDTH - m.size.0) / 2.0 };
+        (x.floor(), ((HEIGHT - m.size.1) / 2.0).floor())
+    }
+
+    fn now(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    /// Keeps the recipe book up with the slots; what to tell the server.
+    pub fn read(&mut self, names: &Names) -> Vec<play::Serverbound> {
+        let Some(of) = self.book_open() else { return Vec::new() };
+        let m = self.other.as_ref().unwrap_or(&self.own);
+        // What is in the grid counts too, but not what comes out.
+        let (own, grid) = (&self.own.slots[9..45], (of.grid.0 * of.grid.1) as usize);
+        let from = if of.book == 0 { 1 } else { 0 };
+        let slots: Vec<Slot> = own.iter().chain(&m.slots[from..from + grid]).cloned().collect();
+        let told = self.book.look(of, &slots, names);
+        if std::mem::take(&mut self.enters)
+            && let Some(i) = self.book.buttons(of).iter().position(|b| b.act == Act::Book(Leaf::Recipe(0)))
+        {
+            self.cursor = self.menu().places.len() + i;
+        }
+        told
+    }
+
     fn menu(&self) -> &Menu {
         self.other.as_ref().unwrap_or(&self.own)
     }
@@ -449,11 +502,14 @@ impl Screens {
     }
 
     fn corner(&self) -> (f32, f32) {
-        if self.creative.is_some() { creative_corner() } else { self.menu().corner() }
+        if self.creative.is_some() { creative_corner() } else { self.corner_of(self.menu()) }
     }
 
     /// Moves a list by rows, where there is one that goes on; false if not.
     pub fn roll(&mut self, by: i32) -> bool {
+        if self.book_open().is_some() {
+            return self.book.turn_page(by);
+        }
         if let Some(c) = &mut self.creative {
             let rows = c.list().len().div_ceil(9);
             let to = (c.row as i32 + by).clamp(0, rows.saturating_sub(5) as i32) as usize;
@@ -496,7 +552,7 @@ impl Screens {
         let at = self.at();
         let Some(&here) = spots.get(at) else { return };
         // At the end of a list, the list moves.
-        let in_list = |i: usize| if self.creative.is_some() { i < 45 } else { i >= self.menu().places.len() };
+        let in_list = |i: usize| if self.creative.is_some() { i < 45 } else { i >= self.menu().places.len() && self.book_here().is_none() };
         let edge = |s: &[f32; 4]| (s[0] - here[0]).abs() < 1.0 && (s[1] - here[1]) * dy > 1.0;
         if dy != 0.0 && in_list(at) && !spots.iter().enumerate().any(|(i, s)| in_list(i) && edge(s)) && self.roll(dy as i32) {
             return;
@@ -515,15 +571,19 @@ impl Screens {
     }
 
     fn buttons(&self) -> Vec<station::Button> {
-        station::buttons(self.menu(), &self.items, &self.cuts)
+        match self.book_here() {
+            Some(of) => self.book.buttons(of),
+            None => station::buttons(self.menu(), &self.items, &self.cuts),
+        }
     }
 
     /// The button the cursor is on, or one that is touched.
-    pub fn press(&mut self, touch: Option<(f32, f32)>) -> Option<Pressed> {
-        if self.creative.is_some() || self.other.is_none() {
+    pub fn press(&mut self, touch: Option<(f32, f32)>, how: Click) -> Option<Pressed> {
+        let book = self.book_here();
+        if self.creative.is_some() || self.other.is_none() && book.is_none() {
             return None;
         }
-        let (cx, cy) = self.menu().corner();
+        let (cx, cy) = self.corner();
         let slots = self.menu().places.len();
         let list = self.buttons();
         let n = match touch {
@@ -532,6 +592,13 @@ impl Screens {
         };
         let b = list.get(n)?;
         self.cursor = slots + n;
+        if let (Act::Book(leaf), Some(of)) = (b.act, book) {
+            let (id, now) = (self.menu().id, self.now());
+            return Some(self.book.press(of, leaf, how, touch.is_some(), id, now));
+        }
+        if how != Click::Whole {
+            return None;
+        }
         if !b.on {
             return Some(Pressed::Nothing);
         }
@@ -548,6 +615,16 @@ impl Screens {
         let m = self.other.as_mut().filter(|m| m.kind == Kind::Anvil)?;
         m.state_of.name.clone_from(&name);
         Some(play::Serverbound::RenameItem(play::RenameItem { name }))
+    }
+
+    /// Opens or closes the recipe book, where there is one.
+    pub fn turn_book(&mut self) -> Option<Pressed> {
+        let of = self.book_here().filter(|_| self.is_open())?;
+        let (slots, id, now) = (self.menu().places.len(), self.menu().id, self.now());
+        let pressed = self.book.press(of, Leaf::Toggle, Click::Whole, false, id, now);
+        self.enters = self.book.is_open(of);
+        self.cursor = self.cursor.min(slots);
+        Some(pressed)
     }
 
     /// What a touch is on: a creative tab turns to it, a slot gets the cursor.
@@ -572,6 +649,10 @@ impl Screens {
     fn outside(&self, x: f32, y: f32) -> bool {
         let (cx, cy) = self.corner();
         let (w, h) = if self.creative.is_some() { (195.0, 136.0) } else { self.menu().size };
+        // The book isn't outside (RecipeBookComponent.hasClickedOutside).
+        if self.book_open().is_some() && x > cx - cookbook::ASIDE - 30.0 && x < cx && y > cy && y < cy + cookbook::SIZE.1 {
+            return false;
+        }
         let edge = if self.creative.is_some() { 32.0 } else { 4.0 };
         x < cx - 4.0 || y < cy - edge || x > cx + w + 4.0 || y > cy + h + edge
     }
@@ -619,6 +700,10 @@ impl Screens {
 
     /// Another creative tab, to the left or right.
     pub fn turn_tab(&mut self, by: isize) {
+        if let Some(of) = self.book_open() {
+            self.book.turn_tab(of, by);
+            return;
+        }
         if let Some(c) = &mut self.creative {
             *c = Creative::new((c.tab as isize + by).rem_euclid(self.tabs.len() as isize) as usize);
             self.own_tab();
@@ -647,6 +732,10 @@ impl Screens {
     }
 
     pub fn search(&mut self, text: String) {
+        if self.book_open().is_some() {
+            self.book.seek(text);
+            return;
+        }
         if let Some(c) = &mut self.creative {
             *c = Creative { search: text.to_lowercase(), ..Creative::new(c.tab) };
         }
@@ -724,6 +813,9 @@ impl Screens {
         let own = self.other.is_none();
         let m = self.other.as_mut().unwrap_or(&mut self.own);
         let mut c = Clicks { kind: m.kind, first: m.kind.layout().2.len(), slots: &mut m.slots, carried: &mut self.carried, items: &items, changed: Vec::new() };
+        if (0..c.first as i32).contains(&at) {
+            self.book.settle();
+        }
         c.click(at, input, false);
         let changed = c.changed;
         let (input, button) = input.wire();
@@ -755,7 +847,12 @@ impl Screens {
         let held = self.carried.is_some();
         let mut out = Vec::new();
         if self.on_button() {
-            out.push(("A", "Select"));
+            let recipe = self.cursor.checked_sub(self.menu().places.len()).and_then(|i| self.buttons().get(i).map(|b| b.act));
+            if let Some(Act::Book(Leaf::Recipe(_) | Leaf::Way(_))) = recipe {
+                out.extend([("A", "Place"), ("X", "Place All"), ("Y", "More")]);
+            } else {
+                out.push(("A", "Select"));
+            }
         } else if held {
             out.extend([("A", "Place"), ("Y", "Place One"), ("ZL", "Drop")]);
         } else {
@@ -772,6 +869,12 @@ impl Screens {
         if self.creative.is_some() || self.from_creative {
             out.push(("L R", "Tabs"));
         }
+        if self.book_open().is_some() {
+            out.push(("L R", "Tabs"));
+        }
+        if self.book_here().is_some() {
+            out.push(("-", "Recipes"));
+        }
         if self.searching().is_some() {
             out.push(("-", "Search"));
         }
@@ -782,7 +885,7 @@ impl Screens {
     /// Where the player's own picture goes in the inventory screen (middle of the feet, and how tall).
     pub fn doll(&self, zoom: f32) -> Option<(f32, f32, f32)> {
         if self.creative.is_none() && self.other.is_none() {
-            let (x, y) = self.own.corner();
+            let (x, y) = self.corner_of(&self.own);
             let out = |v: f32, all: f32| all / 2.0 + (v - all / 2.0) * zoom;
             return Some((out(x + 51.0, WIDTH), out(y + 75.0, HEIGHT), 60.0 * zoom));
         }
@@ -793,7 +896,7 @@ impl Screens {
     /// pixels, if it fits.
     pub fn zoom(&self) -> f32 {
         let (w, h) = self.menu().size;
-        if self.creative.is_none() && w <= 280.0 && h <= 167.0 { 1.5 } else { 1.0 }
+        if self.creative.is_none() && self.book_open().is_none() && w <= 280.0 && h <= 167.0 { 1.5 } else { 1.0 }
     }
 
     /// The screen that is open, or the player's own slots. `focus`: the buttons are for it.
@@ -815,7 +918,7 @@ impl Screens {
 
     fn draw_menu(&self, c: &mut Canvas, names: &Names, focus: bool) {
         let m = self.menu();
-        let (x, y) = m.corner();
+        let (x, y) = self.corner_of(m);
         match m.kind {
             Kind::Rows(n) => {
                 let top = n as f32 * 18.0 + 17.0;
@@ -826,6 +929,9 @@ impl Screens {
         }
         self.draw_extras(m, c, x, y);
         let here = self.cursor.checked_sub(m.places.len()).filter(|_| focus);
+        if let Some(of) = self.book_here() {
+            self.book.draw(of, c, names, x, y, here);
+        }
         station::draw(m, c, names, &self.cuts, names.effects, x, y, here);
         if let Kind::Mount(n) = m.kind {
             if n > 0 {
@@ -879,6 +985,17 @@ impl Screens {
                 c.sprite("container/slot_highlight_front", x + sx - 4.0, y + sy - 4.0);
             }
         }
+        // GhostSlots.extractRenderState.
+        let ghosts = self.book_here().map_or(Vec::new(), |of| self.book.ghosts(m.id, of, self.now()));
+        for (i, s) in ghosts {
+            let Some(&(sx, sy)) = m.places.get(i) else { continue };
+            let (sx, sy) = (x + sx, y + sy);
+            let result = i == 0 && m.kind == Kind::Crafting;
+            let wide = if result { 4.0 } else { 0.0 };
+            c.rect(sx - wide, sy - wide, 16.0 + wide * 2.0, 16.0 + wide * 2.0, [255, 0, 0, 48]);
+            c.item(ui::Stack { count: if i == 0 { s.count } else { 1 }, ..seen(&s) }, sx, sy);
+            c.rect(sx, sy, 16.0, 16.0, [255, 255, 255, 48]);
+        }
         // Titles.
         let across = |c: &Canvas, t: &str| ((m.size.0 - c.width(t)) / 2.0).floor();
         let (tx, ty) = match m.kind {
@@ -912,6 +1029,9 @@ impl Screens {
                     && let Some(o) = m.state_of.offers.get(n)
                 {
                     c.tooltip(&names.lines(&o.result, false), x + b.at[0] + 84.0, y + b.at[1] + 8.0);
+                }
+                if let (Act::Book(leaf), Some(of)) = (b.act, self.book_here()) {
+                    c.tooltip(&self.book.about(of, leaf, names, self.now()), x + b.at[0] + 12.0, y + b.at[1] + 12.0);
                 }
                 if let station::Act::Power(e, _) = b.act {
                     let name = names.effects.get(e as usize).and_then(|n| names.words.get(&format!("effect.minecraft.{n}"))).cloned().unwrap_or_default();

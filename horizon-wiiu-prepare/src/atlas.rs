@@ -107,7 +107,7 @@ impl Atlas {
         for (name, path) in pngs(&t.join("environment/celestial")) {
             a.add(format!("sky/{name}"), &path, None);
         }
-        for (name, crop) in [("title/minecraft", (1024, 256)), ("title/edition", (512, 64)), ("book", (192, 192))] {
+        for (name, crop) in [("title/minecraft", (1024, 256)), ("title/edition", (512, 64)), ("book", (192, 192)), ("recipe_book", (148, 167))] {
             a.add(name.into(), &t.join(format!("gui/{name}.png")), Some(crop));
         }
         for (name, path) in [("shadow", "misc/shadow"), ("vignette", "misc/vignette"), ("orb", "entity/experience/experience_orb"), ("bubble_column", "misc/underwater")] {

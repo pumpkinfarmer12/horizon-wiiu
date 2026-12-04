@@ -234,6 +234,8 @@ pub struct Extra {
     /// A swing that goes on: ticks into it and how long it takes.
     pub swinging: Option<(i32, i32)>,
     pub swing_stab: bool,
+    /// Ticks since its spear, held out, met somebody.
+    pub met: i32,
     pub pose: u8,
     /// Which way the bed faces it sleeps in, if it does: 1 north, 2 south, 3 west, 4 east.
     pub bed: u8,
@@ -447,10 +449,13 @@ impl Mob {
     pub fn swing(&mut self, off_hand: bool) {
         let item = self.extra.hands[usize::from(off_hand)];
         let spear = item.and_then(spear::Kinetic::of);
-        let takes = spear.as_ref().map_or(6, |k| k.attack_ticks);
+        self.swing_for(off_hand, spear.is_some(), spear.map_or(6, |k| k.attack_ticks));
+    }
+
+    pub fn swing_for(&mut self, off_hand: bool, stab: bool, takes: i32) {
         if self.extra.swinging.is_none_or(|(t, all)| t >= all / 2 || t < 0) {
             self.extra.swinging = Some((-1, takes));
-            self.extra.swing_stab = spear.is_some();
+            self.extra.swing_stab = stab;
             self.extra.swing_right_arm = Some(off_hand == self.main_arm_left());
         }
     }
@@ -487,6 +492,7 @@ impl Mob {
             self.death_time = (self.death_time + 1).min(20);
         }
         // LivingEntity.updateSwingTime
+        self.extra.met += 1;
         self.anim.attack_anim_o = self.anim.attack_anim;
         if let Some((t, all)) = self.extra.swinging {
             self.extra.swinging = (t + 1 < all).then_some((t + 1, all));

@@ -398,6 +398,21 @@ impl Entity {
         }
     }
 
+    /// An armour stand nobody can touch.
+    pub fn marker(&self) -> bool {
+        self.more.as_ref().is_some_and(|m| m.flags & 16 != 0)
+    }
+
+    /// Something is in the frame.
+    pub fn shows_item(&self) -> bool {
+        self.item.is_some()
+    }
+
+    /// Somebody sits on it.
+    pub fn seat(&self) -> Option<i32> {
+        self.rides.map(|r| r.on)
+    }
+
     pub fn saddled(&self) -> bool {
         self.worn[7].is_some()
     }
@@ -682,9 +697,9 @@ impl Around {
     }
 
     /// Its arm swings.
-    pub fn struck(&mut self, id: i32, off_hand: bool) {
+    pub fn struck(&mut self, id: i32, (off_hand, stab, takes): (bool, bool, i32)) {
         if let Some(m) = self.map.get_mut(&id).and_then(|e| e.mob.as_mut()) {
-            m.swing(off_hand);
+            m.swing_for(off_hand, stab, takes);
         }
     }
 
@@ -923,7 +938,10 @@ pub fn track(entities: &Entities, packet: play::Clientbound) {
         }
         play::Clientbound::SwingAnimation(p) => {
             if let Some(m) = map.get_mut(&p.id).and_then(|e| e.mob.as_mut()) {
-                m.swing(p.hand != 0);
+                // 0: not at all, 1: a blow, 2: a stab.
+                if p.kind != 0 {
+                    m.swing_for(p.hand != 0, p.kind == 2, p.duration.clamp(1, 1000));
+                }
             }
         }
         play::Clientbound::RemoveEntities(p) => {
@@ -1408,7 +1426,7 @@ fn tnt(e: &Entity, p: [f32; 3], light: [f32; 3], t: &Things, scene: &Scene, draw
 }
 
 /// A white box a hair over a whole block.
-fn whitened(place: &Place, scene: &Scene, draw: &mut Draw) {
+pub fn whitened(place: &Place, scene: &Scene, draw: &mut Draw) {
     let w = scene.atlas.sprites.get("white").map_or([0; 4], |s| s.at);
     let (u, v) = (f32::from(w[0]) + 2.0, f32::from(w[1]) + 2.0);
     draw.phase(Phase::Late);
@@ -1739,17 +1757,21 @@ fn orb(e: &Entity, p: [f32; 3], scene: &Scene, draw: &mut Draw) {
 fn fire(p: [f32; 3], [wide, tall]: [f32; 2], scene: &Scene, draw: &mut Draw) {
     let w = wide * 1.4;
     let (right, _) = facing([p[0], scene.air.eye[1], p[2]], scene.air.eye);
-    let layer = scene.models.fire[0];
-    let m = scene.models.moving[layer as usize] as usize;
-    let layer = layer.wrapping_add(scene.moving.get(m).map_or(0, |m| *m as i16 as u16));
-    let (mut y, mut half) = (p[1], w * 0.5);
-    let mut flip = false;
-    while y < p[1] + tall {
-        let at = |a: f32, b: f32, u: f32, v: f32| Vertex::block([p[0] + right[0] * a, y + b, p[2] + right[2] * a], if flip { 16.0 - u } else { u }, v, layer, [255; 4]);
-        draw.quad(Img::Blocks, Mode::Solid, [at(-half, 0.0, 0.0, 16.0), at(half, 0.0, 16.0, 16.0), at(half, w, 16.0, 0.0), at(-half, w, 0.0, 0.0)]);
-        y += w * 0.45;
-        half *= 0.9;
-        flip = !flip;
+    let mut left = tall / w;
+    // Each is a little farther from the eye than the one under it.
+    let (mut half, mut near) = (0.5 * w, (0.3 - left.trunc() * 0.02) * w);
+    let layers = scene.models.fire.map(|l| l.wrapping_add(scene.moving.get(scene.models.moving[l as usize] as usize).map_or(0, |m| *m as i16 as u16)));
+    for i in 0.. {
+        if left <= 0.0 {
+            break;
+        }
+        let (layer, flip) = (layers[i % 2], i / 2 % 2 == 0);
+        let y = p[1] + i as f32 * 0.45 * w;
+        let at = |a: f32, b: f32, u: f32, v: f32| {
+            Vertex::block([p[0] + right[0] * a - right[2] * near, y + b, p[2] + right[2] * a + right[0] * near], if flip { 16.0 - u } else { u }, v, layer, [255; 4])
+        };
+        draw.quad(Img::Blocks, Mode::Solid, [at(-half, 0.0, 0.0, 16.0), at(half, 0.0, 16.0, 16.0), at(half, 1.4 * w, 16.0, 0.0), at(-half, 1.4 * w, 0.0, 0.0)]);
+        (left, half, near) = (left - 0.45, half * 0.9, near - 0.03 * w);
     }
 }
 

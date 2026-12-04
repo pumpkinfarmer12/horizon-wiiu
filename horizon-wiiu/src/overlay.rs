@@ -34,7 +34,7 @@ pub mod effect {
     pub const WEAVING: i32 = 36;
     pub const SLOW_FALLING: i32 = 27;
     /// Those that are bad for you stand in the lower row.
-    pub const HARMFUL: [i32; 17] = [1, 3, 4, 6, 8, 14, 16, 17, 18, 19, 23, 24, 26, 30, 32, 33, 34];
+    pub const HARMFUL: [i32; 20] = [1, 3, 6, 8, 14, 16, 17, 18, 19, 23, 24, 26, 30, 32, 33, 34, 35, 36, 37, 38];
 }
 
 #[derive(Clone, Copy)]

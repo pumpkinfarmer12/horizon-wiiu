@@ -13,15 +13,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use horizon_mobs::spear::Kinetic;
 use horizon_protocol::item::{Component, component};
 use horizon_protocol::packets::{Empty, play};
 
 use crate::advance::{self, Advancements};
+use crate::aim;
 use crate::book::Book;
 use crate::border::Border;
 use crate::controls::{Action, Controls};
 use crate::draw::{Draw, Img, Mode, Phase, Vertex};
-use crate::hand::{Hand, Using};
+use crate::hand::{Hand, Held, Swing, Using};
 use crate::hud::Shapes;
 use crate::maps::Maps;
 use crate::math::{Random, place_seed};
@@ -113,6 +115,10 @@ pub struct Game {
     /// Ticks since A was last pressed, for the double tap that toggles flying.
     since_jump_press: u32,
     pub free_camera: bool,
+    /// What a message can go on with.
+    pub suggest: crate::suggest::Suggest,
+    /// Whether it rains on the player.
+    pub rained_on: bool,
     /// PlayerLoaded has gone (once per level).
     loaded_sent: bool,
     pub screens: Screens,
@@ -163,6 +169,8 @@ pub struct Game {
     pub words: Arc<HashMap<String, String>>,
     /// The entity the crosshair is on, nearer than any block.
     pub entity_target: Option<i32>,
+    /// Where on it.
+    entity_at: Option<[f64; 3]>,
     /// Kinds of damage and records by the server's numbers.
     pub damages: Vec<String>,
     pub songs: Vec<String>,
@@ -195,6 +203,7 @@ mod action {
     pub const DROP_ITEM: i32 = 5;
     pub const RELEASE_USE: i32 = 6;
     pub const SWAP_HANDS: i32 = 7;
+    pub const STAB: i32 = 8;
 }
 
 impl Game {
@@ -243,6 +252,8 @@ impl Game {
             settings,
             since_jump_press: 100,
             free_camera: false,
+            suggest: Default::default(),
+            rained_on: false,
             loaded_sent: false,
             screens: Screens::new(tabs, uses.clone(), Arc::new(items.clone())),
             uses,
@@ -286,6 +297,7 @@ impl Game {
             slot_changed: Instant::now(),
             words,
             entity_target: None,
+            entity_at: None,
         }
     }
 
@@ -317,6 +329,7 @@ impl Game {
     /// The connection is gone: nobody to send to, nothing to play.
     pub fn left(&mut self) {
         (self.outbox, self.talk) = (None, None);
+        self.suggest.clear();
         self.player = None;
         self.screens.clear();
         self.overlay = Overlay::new();
@@ -429,6 +442,8 @@ impl Game {
         // The word that it happened comes a moment before the health that says so.
         self.dead &= now < self.died_at + 20;
         let mode = self.game_mode;
+        // UseEffects: a spear held out doesn't slow.
+        let slowed = self.using.is_some() && self.held(self.using_hand).spear.is_none();
         let Some(player) = self.player.as_mut() else {
             *c = Controls { move_x: c.move_x, move_y: c.move_y, look_x: c.look_x, look_y: c.look_y, ..Controls::default() };
             return;
@@ -490,7 +505,7 @@ impl Game {
         self.since_jump_press = self.since_jump_press.saturating_add(1);
 
         let input = if walking {
-            Input { forward: c.move_y, strafe: -c.move_x, jump: c.jump, sneak: c.sneak, sprint: self.sprint_latched, using: self.using.is_some() }
+            Input { forward: c.move_y, strafe: -c.move_x, jump: c.jump, sneak: c.sneak, sprint: self.sprint_latched, using: slowed }
         } else {
             Input::default()
         };
@@ -573,7 +588,25 @@ impl Game {
                 (player.previous, player.pos, player.vel) = (from, at, [0.0; 3]);
                 (player.sneaking, player.sprinting, player.on_ground) = (false, false, false);
             }
-            None => player.tick(input, world, blocks, models),
+            None => {
+                let was = player.bounds();
+                player.tick(input, world, blocks, models);
+                // LivingEntity.checkAutoSpinAttack: whom it meets throws it back.
+                if player.spin > 0
+                    && let Ok(around) = entities.lock()
+                {
+                    let now = player.bounds();
+                    let met = around.map.iter().filter(|(id, _)| **id != self.entity_id).any(|(_, e)| {
+                        let Some(ty) = types.get(e.kind as usize).filter(|_| e.mob.is_some()) else { return false };
+                        let ([w, h], p) = (e.size(ty).map(f64::from), e.at());
+                        let (lo, hi) = ([p[0] - w / 2.0, p[1], p[2] - w / 2.0], [p[0] + w / 2.0, p[1] + h, p[2] + w / 2.0]);
+                        (0..3).all(|i| lo[i] < was.max[i].max(now.max[i]) && hi[i] > was.min[i].min(now.min[i]))
+                    });
+                    if met {
+                        (player.spin, player.vel) = (0, player.vel.map(|v| v * -0.2));
+                    }
+                }
+            }
         }
         let moved = ((player.pos[0] - before[0]).powi(2) + (player.pos[2] - before[2]).powi(2)).sqrt();
 
@@ -612,7 +645,9 @@ impl Game {
         let held = self.screens.slot(HOTBAR + self.slot as usize).map(|s| s.item);
         let speed = held.and_then(|i| self.uses.get(i as usize)).map_or(4.0, |i| i.attack_speed);
         let off = self.screens.slot(OFF_HAND).map(|s| s.item);
-        self.hand.tick(held, off, speed, vel, moved, on_ground, [rot.1, rot.0]);
+        // LocalPlayer.isHandsBusy: rowing.
+        let busy = self.vehicle.as_ref().is_some_and(|v| v.kind == vehicle::Kind::Boat) && flags & 15 != 0;
+        self.hand.tick(held, off, speed, vel, moved, on_ground, [rot.1, rot.0], busy);
         // LocalPlayer.sendPosition.
         self.since_pos += 1;
         let d: f64 = (0..3).map(|i| (pos[i] - self.sent_pos[i]).powi(2)).sum();
@@ -659,24 +694,43 @@ impl Game {
         let reach = self.reach[0];
         let eye = [eye[0], eye[1], eye[2]];
         self.target = if mode == SPECTATOR || self.free_camera { None } else { player::ray(eye, self.look_vector(), reach, world, blocks) };
-        self.entity_target = if mode == SPECTATOR || self.free_camera { None } else { self.aimed_entity(eye, entities, types) };
+        (self.entity_target, self.entity_at) = if mode == SPECTATOR || self.free_camera { None } else { self.aimed_entity(eye, entities, types) }.unzip();
+        // The entity is in front: no block is aimed at.
         if self.entity_target.is_some() {
-            // The entity is in front: no block is aimed at, and ZR hits once a press.
             self.target = None;
-            if let Some(id) = self.entity_target
-                && c.attack_pressed
-            {
-                self.send(play::Serverbound::Attack(play::Attack { id }));
-                self.hand.struck();
-            }
         }
-        if walking && (c.attack_pressed || (c.attack && self.target.is_some())) {
+        let free = walking && !busy && mode != SPECTATOR && self.using.is_none();
+        let spear = self.held(0).spear;
+        if let Some(k) = spear {
+            // MultiPlayerGameMode.piercingAttack: it goes through all in front, once it is ready.
+            if free && c.attack_pressed && self.hand.ready(speed, 0.0) >= 1.0 {
+                self.hand_action(action::STAB);
+                self.hand.struck(false);
+                self.hand.swing(Swing { off: false, stab: true, takes: self.swing_time(k.attack_ticks) });
+                self.cue_named(k.attack_sound.trim_start_matches("minecraft:"), None, 1.0, 1.0);
+            }
+        } else if free && (c.attack_pressed || (c.attack && self.target.is_some())) {
+            if c.attack_pressed {
+                if let Some(id) = self.entity_target {
+                    self.send(play::Serverbound::Attack(play::Attack { id }));
+                    // Player.causeExtraKnockback: a blow at somebody in full run takes the run out of it.
+                    let person = entities.lock().is_ok_and(|a| a.map.get(&id).and_then(|e| types.get(e.kind as usize)).is_some_and(|t| t.category == 3));
+                    if person
+                        && sprinting
+                        && self.hand.ready(speed, 0.5) > 0.9
+                        && let Some(p) = &mut self.player
+                    {
+                        p.vel = [p.vel[0] * 0.6, p.vel[1], p.vel[2] * 0.6];
+                        (p.sprinting, self.sprint_latched) = (false, false);
+                    }
+                }
+                if self.target.is_none() {
+                    self.hand.struck(self.entity_target.is_none());
+                }
+            }
             // The arm swings, for others to see too.
             self.send(play::Serverbound::Punch(Empty));
-            self.hand.swing();
-            if c.attack_pressed && self.entity_target.is_none() && self.target.is_none() && mode != CREATIVE {
-                self.hand.struck();
-            }
+            self.swing(0);
         }
         // One at a press; the button held, all that is in the hand.
         self.drop_ticks = if c.drop { self.drop_ticks + 1 } else { 0 };
@@ -685,8 +739,7 @@ impl Game {
             // LocalPlayer.drop: it is gone at once, for the server takes that for granted.
             self.hand_action(if all { action::DROP_ALL } else { action::DROP_ITEM });
             if self.screens.drop_held(self.slot as usize, all) {
-                self.hand.swing();
-                self.send(play::Serverbound::Punch(Empty));
+                self.swing(0);
             }
         }
         if c.swap_pressed && walking && mode != SPECTATOR {
@@ -699,8 +752,8 @@ impl Game {
         {
             self.send(play::Serverbound::PickItemFromBlock(play::PickItemFromBlock { pos: hit.pos, include_data: false }));
         }
-        self.break_blocks(c.attack && walking, world, blocks, models, particles, in_water, player_on_ground);
-        self.use_items(c.use_item && walking, world, blocks, models, particles, c.sneak);
+        self.break_blocks(c.attack && free && spear.is_none(), world, blocks, models, particles, in_water, player_on_ground);
+        self.use_items(c.use_item && walking && !busy, world, blocks, models, particles, c.sneak, entities, types);
         particles.look_around(eye, world, &mut self.cues);
         self.send(play::Serverbound::ClientTickEnd(Empty));
         if let Ok(mut around) = entities.lock()
@@ -709,7 +762,7 @@ impl Game {
         {
             let shown = |i: usize| self.screens.slot(i).map(|s| crate::look::of(s));
             let worn = [shown(HOTBAR + self.slot as usize), shown(OFF_HAND), shown(8), shown(7), shown(6), shown(5), None, None];
-            let pose = if self.overlay.bed.is_some() { 2 } else if p.gliding { 1 } else if p.swimming || p.height < 1.0 { 3 } else if p.sneaking { 5 } else { 0 };
+            let pose = if self.overlay.bed.is_some() { 2 } else if p.gliding { 1 } else if p.spin > 0 { 4 } else if p.swimming || p.height < 1.0 { 3 } else if p.sneaking { 5 } else { 0 };
             around.own(entities::Own {
                 id: self.entity_id,
                 kind: kind as i32,
@@ -726,8 +779,8 @@ impl Game {
                 using: self.using.map(|_| self.using_hand),
                 seat: self.riding,
             });
-            if self.hand.struck_now() {
-                around.struck(self.entity_id, false);
+            if let Some(s) = self.hand.struck_now() {
+                around.struck(self.entity_id, (s.off, s.stab, s.takes));
             }
             // ClientPacketListener.handleTakeItemEntity.
             for t in around.taken.iter_mut().filter(|t| !t.heard) {
@@ -784,7 +837,7 @@ impl Game {
 
     /// The nearest entity on the crosshair within reach (3 blocks, 5 in creative) and in front of
     /// the block aimed at.
-    fn aimed_entity(&self, eye: [f64; 3], entities: &Entities, types: &[EntityType]) -> Option<i32> {
+    fn aimed_entity(&self, eye: [f64; 3], entities: &Entities, types: &[EntityType]) -> Option<(i32, [f64; 3])> {
         let dir = self.look_vector();
         let reach = self.reach[1];
         let block = self.target.map_or(reach, |h| {
@@ -797,18 +850,18 @@ impl Game {
             .filter(|(id, _)| **id != self.entity_id)
             .filter_map(|(&id, e)| {
                 let ty = types.get(e.kind as usize)?;
-                // Things lying or flying about (items, arrows) can't be hit.
-                if ty.category == 0 && ty.width < 0.5 {
+                // Nor what the player sits on.
+                if !aim::solid(ty, e) || self.riding == Some(id) {
                     return None;
                 }
-                let w = f64::from(ty.width) / 2.0;
-                let p = e.at();
-                let (lo, hi) = ([p[0] - w, p[1], p[2] - w], [p[0] + w, p[1] + f64::from(ty.height), p[2] + w]);
-                Some((player::enter(eye, dir, lo, hi)?, id))
+                let [w, h] = e.size(ty).map(f64::from);
+                let (w, p) = (w / 2.0, e.at());
+                let (lo, hi) = ([p[0] - w, p[1], p[2] - w], [p[0] + w, p[1] + h, p[2] + w]);
+                Some((player::enter(eye, dir, lo, hi)?, id, p))
             })
-            .filter(|(t, _)| *t < block.min(reach))
+            .filter(|(t, ..)| *t < block.min(reach))
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, id)| id)
+            .map(|(t, id, p)| (id, std::array::from_fn(|i| eye[i] + dir[i] * t - p[i])))
     }
 
     fn action(&mut self, action: i32, hit: &Hit) {
@@ -1035,7 +1088,8 @@ impl Game {
 
     /// How a hand's item is being used (0 the right, 1 the left).
     pub fn use_pose(&self, hand: i32) -> Using {
-        let Some(left) = self.using.filter(|_| hand == self.using_hand) else { return Using::No };
+        let idle = if self.player.as_ref().is_some_and(|p| p.spin > 0) { Using::Spin } else { Using::No };
+        let Some(left) = self.using.filter(|_| hand == self.using_hand) else { return idle };
         let Some(item) = self.in_hand(hand) else { return Using::No };
         if item.ticks > 0 {
             return Using::Eat(left.saturating_sub(4) as f32, f32::from(item.ticks));
@@ -1043,10 +1097,49 @@ impl Game {
         let t = self.use_ticks as f32;
         match item.key.as_str() {
             "bow" => Using::Bow(t),
+            k if k.ends_with("_spear") => Using::Lance(t),
             "trident" => Using::Spear(t),
-            "crossbow" => Using::Crossbow(t),
+            "crossbow" => Using::Crossbow(t * 25.0 / self.loading(hand)),
             _ => Using::Other,
         }
+    }
+
+    /// CrossbowItem.getChargeDuration.
+    fn loading(&self, hand: i32) -> f32 {
+        (25.0 - self.enchanted(hand, "minecraft:quick_charge") as f32 * 5.0).max(1.0)
+    }
+
+    /// The level of an enchantment on what a hand holds; 0 without it.
+    fn enchanted(&self, hand: i32, name: &str) -> i32 {
+        let s = self.screens.slot(if hand == 0 { HOTBAR + self.slot as usize } else { OFF_HAND });
+        let Some(Component::Enchantments(list)) = s.and_then(|s| s.component(component::ENCHANTMENTS)) else { return 0 };
+        list.iter().find(|e| self.enchantments.get(e.0 as usize).is_some_and(|n| n == name)).map_or(0, |e| e.1)
+    }
+
+    /// Entity.isInWaterOrRain.
+    fn wet(&self) -> bool {
+        self.rained_on || self.player.as_ref().is_some_and(|p| p.in_water)
+    }
+
+    /// What a hand shows, as far as how it is held goes.
+    pub fn held(&self, hand: i32) -> Held {
+        let slot = if hand == 0 { HOTBAR + self.slot as usize } else { OFF_HAND };
+        let Some(s) = self.screens.slot(slot) else { return Held::default() };
+        Held { spear: self.in_slot(slot).and_then(|i| Kinetic::of(&format!("minecraft:{}", i.key))), loaded: crate::look::get(crate::look::of(s)).is_some_and(|l| l.charged > 0) }
+    }
+
+    /// LivingEntity.getModifiedSwingDuration: haste and fatigue count.
+    fn swing_time(&self, takes: i32) -> i32 {
+        let has = |e| self.overlay.has(e);
+        match has(effect::HASTE).max(has(effect::CONDUIT_POWER)) {
+            Some(h) => takes - 1 - h,
+            None => takes + has(effect::FATIGUE).map_or(0, |f| (1 + f) * 2),
+        }
+    }
+
+    /// A hand moves with what it does.
+    fn swing(&mut self, hand: i32) {
+        self.hand.swing(Swing { off: hand == 1, stab: false, takes: self.swing_time(6) });
     }
 
     /// The map a hand shows.
@@ -1064,7 +1157,7 @@ impl Game {
             return self.uses.iter().rposition(|i| i.key == "fishing_rod_cast").map(|i| i as i32 | looks & things::GLINT);
         }
         let ticks = if self.using.is_some() && hand == self.using_hand { self.use_ticks.max(1) as f32 } else { 0.0 };
-        Some(crate::mobs::in_use(&self.uses, looks, ticks))
+        Some(crate::mobs::in_use(&self.uses, looks, if matches!(self.use_pose(hand), Using::Crossbow(_)) { ticks * 25.0 / self.loading(hand) } else { ticks }))
     }
 
     /// How wide the view is now, against the setting.
@@ -1113,6 +1206,21 @@ impl Game {
         }
     }
 
+    /// Whether a click with a hand ends at somebody, and then whether the hand swings.
+    fn answers(&self, id: i32, hand: i32, sneaking: bool, entities: &Entities, types: &[EntityType]) -> Option<bool> {
+        let around = entities.lock().ok()?;
+        let e = around.map.get(&id)?;
+        let stack = self.screens.slot(if hand == 0 { HOTBAR + self.slot as usize } else { OFF_HAND });
+        let with = aim::With {
+            item: self.in_hand(hand).map_or("", |i| i.key.as_str()),
+            number: stack.map_or(0, |s| s.item),
+            named: stack.is_some_and(|s| s.component(component::CUSTOM_NAME).is_some()),
+            sneaking,
+            taken: around.map.values().any(|o| o.seat() == Some(id)),
+        };
+        aim::answers(e, types.get(e.kind as usize)?, &with)
+    }
+
     /// What the item in hand does.
     fn held_item(&self) -> Option<&Item> {
         self.in_hand(0)
@@ -1129,11 +1237,21 @@ impl Game {
     /// Minecraft.startUseItem: on the entity or block aimed at, else (or if that does nothing) the
     /// item itself; every 4 ticks while held. Eating and drawing a bow go on until done or let go.
     #[allow(clippy::too_many_arguments)]
-    fn use_items(&mut self, holding: bool, world: &World, blocks: &Blocks, models: &Models, particles: &mut Particles, sneaking: bool) {
+    fn use_items(&mut self, holding: bool, world: &World, blocks: &Blocks, models: &Models, particles: &mut Particles, sneaking: bool, entities: &Entities, types: &[EntityType]) {
         if !holding {
             self.use_delay = 0;
             if self.using.take().is_some() {
                 self.hand_action(action::RELEASE_USE);
+                let pull = self.enchanted(self.using_hand, "minecraft:riptide");
+                if pull > 0
+                    && self.use_ticks >= 10
+                    && self.in_hand(self.using_hand).is_some_and(|i| i.key == "trident")
+                    && self.wet()
+                    && self.riding.is_none()
+                    && let Some(p) = &mut self.player
+                {
+                    p.riptide(0.75 + 0.75 * f64::from(pull), world, blocks);
+                }
                 if self.in_hand(self.using_hand).is_some_and(|i| i.key == "spyglass") {
                     self.cue_named("item.spyglass.stop_using", None, 1.0, 1.0);
                 }
@@ -1161,14 +1279,19 @@ impl Game {
             return;
         }
         self.use_delay = 4;
-        if let Some(id) = self.entity_target {
-            self.send(play::Serverbound::Interact(play::Interact { id, hand: 0, location: [0.0, 0.5, 0.0], secondary: sneaking }));
-            self.hand.swing();
-            self.send(play::Serverbound::Punch(Empty));
-            return;
-        }
         // The right hand's, unless only the left's can be used.
         let hand = i32::from(!self.in_hand(0).is_some_and(usable) && self.in_hand(1).is_some_and(usable));
+        if let Some((id, at)) = self.entity_target.zip(self.entity_at) {
+            for h in 0..=hand {
+                self.send(play::Serverbound::Interact(play::Interact { id, hand: h, location: at, secondary: sneaking }));
+                if let Some(swings) = self.answers(id, h, sneaking, entities, types) {
+                    if swings {
+                        self.swing(h);
+                    }
+                    return;
+                }
+            }
+        }
         let item = self.in_hand(hand).cloned();
         if let Some(hit) = self.target {
             self.sequence += 1;
@@ -1186,8 +1309,7 @@ impl Game {
             let answers = answers && !(sneaking && (self.in_hand(0).is_some() || self.in_hand(1).is_some()));
             let turned = answers && self.turn(&hit, 0, world, blocks);
             if item.as_ref().is_none_or(|i| i.places) || answers || turned {
-                self.send(play::Serverbound::Punch(Empty));
-                self.hand.swing();
+                self.swing(if answers { 0 } else { hand });
                 // A block put down is there at once and sounds like itself, and the hand dips.
                 if !answers
                     && let Some(i) = item.filter(|i| i.places)
@@ -1211,6 +1333,11 @@ impl Game {
         if !free && (item.food && self.overlay.food >= 20 || shoots && !arrows()) {
             return;
         }
+        // TridentItem.use: one about to break isn't thrown, nor does a riptide pull in the dry.
+        let worn_out = self.screens.slot(slot).is_some_and(|s| s.damage() >= i32::from(item.lasts) - 1);
+        if item.key == "trident" && (worn_out || self.enchanted(hand, "minecraft:riptide") > 0 && !self.wet()) {
+            return;
+        }
         self.sequence += 1;
         let (yaw, pitch) = self.sent_rot;
         self.send(play::Serverbound::UseItem(play::UseItem { hand, sequence: self.sequence, yaw, pitch }));
@@ -1222,9 +1349,11 @@ impl Game {
             if item.key == "spyglass" {
                 self.cue_named("item.spyglass.use", None, 1.0, 1.0);
             }
+            if let Some(k) = self.held(hand).spear {
+                self.cue_named(k.sound.trim_start_matches("minecraft:"), None, 1.0, 1.0);
+            }
         } else if item.key.ends_with("_book") && item.key != "enchanted_book" && item.key != "knowledge_book" {
-            self.hand.swing();
-            self.send(play::Serverbound::Punch(Empty));
+            self.swing(hand);
             // One that is written is opened by the server.
             if item.key == "writable_book" {
                 let at = if hand == 0 { i32::from(self.slot) } else { 40 };
@@ -1232,8 +1361,7 @@ impl Game {
                 self.stop_playing();
             }
         } else if self.does(&item.key, hand, sneaking, world, blocks, models) {
-            self.hand.swing();
-            self.send(play::Serverbound::Punch(Empty));
+            self.swing(hand);
         }
     }
 
@@ -1310,6 +1438,7 @@ impl Game {
                 self.yaw = d[0].atan2(-d[2]) as f32;
                 self.pitch = d[1].atan2(d[0].hypot(d[2])) as f32;
             }
+            P::CustomChatCompletions(p) => self.suggest.complete(p.action, p.entries),
             P::HurtAnimation(p) if p.id == self.entity_id => self.hand.hurt(p.yaw),
             P::UpdateAttributes(p) if p.id == self.entity_id => {
                 for a in &p.values {
@@ -1343,7 +1472,10 @@ impl Game {
             }
             P::UpdateAdvancements(p) => self.advancements.update(p),
             P::AwardStats(p) => self.stats.update(p.stats),
-            P::RecipeBookAdd(p) => self.advancements.learned(advance::recipes(&p)),
+            P::RecipeBookAdd(p) => {
+                self.advancements.learned(advance::recipes(&p));
+                self.screens.packet(P::RecipeBookAdd(p), &words);
+            }
             P::MapItemData(p) => self.maps.borrow_mut().take(p, &words),
             P::OpenBook(p) => {
                 let i = if p.hand == 0 { HOTBAR + self.slot as usize } else { OFF_HAND };
@@ -1397,6 +1529,13 @@ impl Game {
             P::DamageEvent(p) => self.hurt_by(p.source_type),
             // PlayerEvent 9: what was being eaten is eaten; held on, the next one starts.
             P::EntityEvent(p) => {
+                // LivingEntity.onKineticHit: the spear held out has met somebody.
+                if p.event == 2
+                    && let Some(k) = self.held(self.using_hand).spear
+                    && self.hand.meets()
+                {
+                    self.cue_named(k.hit_sound.trim_start_matches("minecraft:"), None, 1.0, 1.0);
+                }
                 if p.event == 9
                     && let Some(item) = self.using.take().and_then(|_| self.in_hand(self.using_hand)).cloned()
                 {
@@ -1457,11 +1596,20 @@ impl Game {
         if text.is_empty() {
             return;
         }
+        self.suggest.say(text);
         if let Some(command) = text.strip_prefix('/') {
             self.command(command.into());
             return;
         }
         self.talk(Word::Say(text.chars().take(256).collect()));
+    }
+
+    /// Finds what a message being typed can go on with.
+    pub fn help(&mut self, text: &str) {
+        let people = self.overlay.players.values().filter(|p| p.listed).map(|p| p.name.clone());
+        if let Some(p) = self.suggest.look(text, people) {
+            self.send(p);
+        }
     }
 
     /// The settings a server wants to know.
@@ -1549,6 +1697,13 @@ impl Game {
             }
             return;
         }
+        let names = Names { items: &self.items, uses: &self.uses, words: &self.words, enchantments: &self.enchantments, effects: &self.effects, attributes: &self.attributes, level: 0, creative: false };
+        for p in self.screens.read(&names) {
+            self.send(p);
+        }
+        if c.b && self.screens.book.back() {
+            return;
+        }
         if c.b || c.plus {
             if let Some(p) = self.screens.close() {
                 self.send(p);
@@ -1575,8 +1730,10 @@ impl Game {
             self.screens.roll(self.scrolled.signum() as i32);
             self.scrolled -= self.scrolled.signum();
         }
-        if c.a && self.press(None) {
-            return;
+        for (pressed, how) in [(c.a, Click::Whole), (c.y, Click::Half), (c.x || c.zr, Click::Quick)] {
+            if pressed && self.press(None, how) {
+                return;
+            }
         }
         if c.finger.is_some() || self.screens.touched() {
             self.touch_screen(c);
@@ -1599,7 +1756,7 @@ impl Game {
         // Where that is on a screen drawn bigger.
         let zoom = if self.pad_inventory() { self.screens.zoom() } else { 1.0 };
         let place = |p: (f32, f32)| (WIDTH / 2.0 + (p.0 - WIDTH / 2.0) / zoom, HEIGHT / 2.0 + (p.1 - HEIGHT / 2.0) / zoom);
-        if c.touch.is_some() && self.press(c.touch.map(place)) {
+        if c.touch.is_some() && self.press(c.touch.map(place), Click::Whole) {
             return;
         }
         for p in self.screens.finger(c.finger.map(place)) {
@@ -1608,8 +1765,16 @@ impl Game {
     }
 
     /// Presses what the cursor is on, or a touch, if that is a button; true if it was.
-    fn press(&mut self, touch: Option<(f32, f32)>) -> bool {
-        let Some(what) = self.screens.press(touch) else { return false };
+    /// The recipe book opens or closes; false where there is none.
+    pub fn turn_book(&mut self) -> bool {
+        let Some(Pressed::Send(p)) = self.screens.turn_book() else { return false };
+        self.cue_named("ui.button.click", None, 0.25, 1.0);
+        self.send(p);
+        true
+    }
+
+    fn press(&mut self, touch: Option<(f32, f32)>, how: Click) -> bool {
+        let Some(what) = self.screens.press(touch, how) else { return false };
         self.cue_named("ui.button.click", None, 0.25, 1.0);
         match what {
             Pressed::Nothing => {}
@@ -1621,6 +1786,7 @@ impl Game {
                 }
             }
             Pressed::Type(name) => self.screens.asks = Some(name),
+            Pressed::Search(text) => self.screens.seeks = Some(text),
         }
         true
     }

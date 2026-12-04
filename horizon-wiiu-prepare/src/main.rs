@@ -37,7 +37,7 @@ use serde_json::Value;
 use models::{Model, Models, Pick, Quad};
 
 const MAGIC: &[u8; 4] = b"HZWB";
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 pub const SIZE: usize = 16;
 const MIPS: usize = 5;
 
@@ -631,6 +631,9 @@ fn main() {
         pack.extend_from_slice(&(t["height"].as_f64().unwrap_or(0.5) as f32).to_be_bytes());
         pack.push(category);
         put_name(&mut pack, strip(name));
+        let food = food(&resources, strip(name), &item_number);
+        pack.push(food.len() as u8);
+        food.iter().for_each(|i| pack.extend_from_slice(&i.to_be_bytes()));
         pack.extend(entities.describe(&shapes, &assets, name, &item_number));
     }
     let mut more = entities.worn(&shapes, &assets);
@@ -742,7 +745,7 @@ fn main() {
         // let go).
         let c = &components[name.as_str()];
         let eaten = c["minecraft:consumable"].as_object().map(|e| e.get("consume_seconds").and_then(Value::as_f64).unwrap_or(1.6));
-        let held = eaten.is_some() || !c["minecraft:blocks_attacks"].is_null() || ["bow", "crossbow", "trident", "spyglass", "brush", "goat_horn"].contains(&short);
+        let held = eaten.is_some() || !c["minecraft:blocks_attacks"].is_null() || !c["minecraft:kinetic_weapon"].is_null() || ["bow", "crossbow", "trident", "spyglass", "brush", "goat_horn"].contains(&short);
         pack.push(u8::from(blocks.contains_key(name.as_str())) | u8::from(held) << 1 | u8::from(!c["minecraft:food"].is_null() && c["minecraft:food"]["can_always_eat"] != Value::Bool(true)) << 2);
         pack.extend_from_slice(&((eaten.unwrap_or(0.0) * 20.0) as u16).to_be_bytes());
         pack.push(rules.len() as u8);
@@ -1076,6 +1079,35 @@ fn creative(resources: &Path, items: &[String], registries: &Value, pack: &mut V
             pack.extend(more);
         }
     }
+}
+
+/// What an animal eats (the item tags), by items' numbers.
+fn food(resources: &Path, kind: &str, number: &impl Fn(&str) -> Option<u16>) -> Vec<u16> {
+    fn list(tags: &Path, tag: &str, out: &mut Vec<String>) {
+        let Some(file) = read_json(&tags.join(format!("{tag}.json"))) else { return };
+        for v in file["values"].as_array().into_iter().flatten() {
+            let Some(n) = v.as_str().or_else(|| v["id"].as_str()) else { continue };
+            match n.strip_prefix('#') {
+                Some(t) => list(tags, strip(t), out),
+                None => out.push(strip(n).into()),
+            }
+        }
+    }
+    let tag = match kind {
+        "mooshroom" => "cow_food",
+        "donkey" | "mule" => "horse_food",
+        "trader_llama" => "llama_food",
+        "nautilus" | "zombie_nautilus" => "nautilus_food",
+        "tadpole" => "frog_food",
+        k => &format!("{k}_food"),
+    };
+    let mut names = Vec::new();
+    list(&resources.join("data/minecraft/tags/item"), tag, &mut names);
+    let mut out: Vec<u16> = names.iter().filter_map(|n| number(n)).collect();
+    out.sort();
+    out.dedup();
+    out.truncate(255);
+    out
 }
 
 /// The English words, with those that go by a new name (DeprecatedTranslationsInfo).

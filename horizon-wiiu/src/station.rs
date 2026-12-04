@@ -4,6 +4,7 @@
 use horizon_protocol::packets::play::{self, NetOffer, Serverbound};
 use horizon_protocol::packets::recipes::{HolderSet, SlotDisplay, UpdateRecipes};
 
+use crate::cookbook::Leaf;
 use crate::pack::Item;
 use crate::screen::{Menu, Names, seen};
 use crate::ui::{Canvas, INK, WHITE};
@@ -30,6 +31,8 @@ pub enum Act {
     Power(i32, bool),
     Confirm,
     Cancel,
+    /// The recipe book's.
+    Book(Leaf),
 }
 
 pub struct Button {
@@ -46,6 +49,8 @@ pub enum Pressed {
     Last(Option<Serverbound>),
     /// A name is wanted.
     Type(String),
+    /// What to look for in the recipe book.
+    Search(String),
 }
 
 /// What a screen's buttons depend on.
@@ -182,6 +187,7 @@ pub fn press(m: &mut Menu, act: Act) -> Pressed {
         }
         Act::Confirm => Pressed::Last(Some(Serverbound::SetBeacon(play::SetBeacon { primary: m.state_of.powers[0], secondary: m.state_of.powers[1] }))),
         Act::Cancel => Pressed::Last(None),
+        Act::Book(_) => Pressed::Nothing,
     }
 }
 

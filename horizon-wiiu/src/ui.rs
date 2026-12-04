@@ -160,7 +160,10 @@ impl<'a> Canvas<'a> {
     /// Draws with everything `scale` times as big, from `x`, `y`, turned by degrees.
     pub fn scaled(&mut self, x: f32, y: f32, scale: f32, degrees: f32, then: impl FnOnce(&mut Canvas)) {
         let before = (self.scale, self.from, self.turn);
-        (self.scale, self.from, self.turn) = (scale, (x, y), degrees.to_radians().sin_cos());
+        let ((s, c), (ds, dc)) = (self.turn, degrees.to_radians().sin_cos());
+        let (px, py) = (x * self.scale, y * self.scale);
+        self.from = (self.from.0 + px * c - py * s, self.from.1 + px * s + py * c);
+        (self.scale, self.turn) = (self.scale * scale, (s * dc + c * ds, c * dc - s * ds));
         then(self);
         (self.scale, self.from, self.turn) = before;
     }
@@ -533,6 +536,9 @@ impl<'a> Canvas<'a> {
 
     /// Java's box for what something is, at the pointer: kept on the screen.
     pub fn tooltip(&mut self, lines: &[String], x: f32, y: f32) {
+        if lines.is_empty() {
+            return;
+        }
         let w = lines.iter().map(|l| self.width(l)).fold(0.0, f32::max);
         let h = if lines.len() == 1 { 8.0 } else { lines.len() as f32 * 10.0 };
         // What of the screen shows, if everything is drawn bigger.

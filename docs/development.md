@@ -25,7 +25,7 @@ for `thread_local!`. Start threads with `sys::thread`, which gives them a stack 
 
 `run` also puts the packs on Cemu's SD card. `run fast` uses Cemu's recompiler, which gets some of this code wrong. Use it for timing and for looking around, and
 check anything strange with the interpreter. Some things show only on a console: atomics, real speed, and how the
-system takes sound and screens. `./dev.sh pad stickr` in a demo build goes through what HOME does (`zl stickr`: closing
+system takes sound and screens. `./dev.sh pad minus stickr` in a demo build goes through what HOME does (`zl minus stickr`: closing
 the game from there).
 The interpreter runs all three cores as one: when it is slow, as with the window hidden, the world may not appear.
 For `dev.sh log` turn on all categories in Cemu's logging settings.

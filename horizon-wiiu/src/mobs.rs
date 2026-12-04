@@ -509,7 +509,7 @@ impl Mobs {
             && usize::from(m.extra.using_off_hand) == hand
             && let Some(k) = m.extra.hands[hand].and_then(spear::Kinetic::of)
         {
-            place = place.mul(&spear::third_person_use_item(&k, m.extra.using_item as f32 + s.partial, look.swing, 0.0, !left).into());
+            place = place.mul(&spear::third_person_use_item(&k, m.extra.using_item as f32 + s.partial, look.swing, m.extra.met as f32 + s.partial, !left).into());
         }
         Some((place, sides))
     }
