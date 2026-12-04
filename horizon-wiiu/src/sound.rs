@@ -1,11 +1,17 @@
 //! Sound: a thread of its own takes what is to be heard, reads and decodes the files of `sounds.pack`
 //! when they are first needed, and plays them on the console's mixer (AX), on the TV and the GamePad.
 //! Loudness falls off and turns left and right as Java's sound engine has it.
+//!
+//! The mixer belongs to one core: its own thread stays on the one it was started on, and its interrupts come
+//! to the main core. Started or spoken to from another, a real console stays silent, and stops dead when the
+//! system wants the screens. So all of AX is used on the main core ([`crate::sys::Core::Draw`]); only reading
+//! and decoding go on elsewhere.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -83,6 +89,32 @@ struct Job {
 /// The way to the sound thread; does nothing where there are no sounds.
 pub struct Sound(Option<Sender<Say>>);
 
+/// Whether the mixer is there to be spoken to.
+static MIXER: AtomicBool = AtomicBool::new(false);
+
+/// Starts the mixer. On the main thread only, like its end.
+fn mixer_on() {
+    if MIXER.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let mut result = ax::InitError::SUCCESS;
+        if ax::is_init() == 0 {
+            let params = ax::InitParams { renderer: ax::InitRenderer::KHZ_48, frame_size: 0, pipeline: ax::InitPipeline::SINGLE };
+            result = ax::init_with_params(&params);
+        }
+        crate::say!("mixer on (core {}): {}, {} Hz", cafe_sys::coreinit::core::get_core_id(), result.0, ax::get_input_samples_per_sec());
+    }
+    MIXER.store(true, Ordering::Relaxed);
+}
+
+fn mixer_off() {
+    if MIXER.swap(false, Ordering::Relaxed) {
+        unsafe { ax::quit() };
+        crate::say!("mixer off");
+    }
+}
+
 struct Choice {
     file: u16,
     weight: u32,
@@ -110,6 +142,14 @@ struct Playing {
     what: (u16, u8),
     /// Where the jukebox is, if it is a record.
     disc: Option<[i32; 3]>,
+    pitch: f32,
+    begun: Instant,
+}
+
+impl Playing {
+    fn new(pcm: Arc<Pcm>, volume: f32, what: (u16, u8)) -> Playing {
+        Playing { voices: Vec::new(), pcm, at: None, volume, far: 16.0, music: false, hum: None, what, disc: None, pitch: 1.0, begun: Instant::now() }
+    }
 }
 
 impl Sound {
@@ -121,6 +161,7 @@ impl Sound {
             crate::say!("no sound: {path}: {e}");
             return Sound(None);
         }
+        mixer_on();
         let (tx, rx) = mpsc::channel();
         let ok = crate::sys::thread("sound").spawn(move || Engine::open(&path).map(|e| e.run(&rx)));
         Sound(ok.is_ok().then_some(tx))
@@ -162,18 +203,32 @@ impl Sound {
         self.say(Say::Hum(name.into()));
     }
 
-    /// Waits until the mixer is let go of: it must be before AX is shut down.
+    /// The sounds are over for good, and the mixer with them.
     pub fn end(&self) {
-        let (tx, rx) = mpsc::channel();
-        self.say(Say::End(tx));
-        let _ = rx.recv_timeout(Duration::from_secs(2));
+        self.still(Say::End);
     }
 
-    /// Silence, and no more to do with the mixer until something is said again. Waits for it.
+    /// Silence, and no mixer until [`Sound::wake`]: the system gets the console without it.
     pub fn rest(&self) {
+        self.still(Say::Rest);
+    }
+
+    pub fn wake(&self) {
+        if self.0.is_some() {
+            mixer_on();
+        }
+    }
+
+    /// Has the sound thread let go of the mixer, and ends that.
+    fn still(&self, word: impl FnOnce(Sender<()>) -> Say) {
         let (tx, rx) = mpsc::channel();
-        self.say(Say::Rest(tx));
-        let _ = rx.recv_timeout(Duration::from_secs(1));
+        self.say(word(tx));
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            // Still in the middle of something with it: taking it away then would be worse.
+            Err(RecvTimeoutError::Timeout) => crate::say!("the sound thread doesn't answer"),
+            // Done; or there is no such thread any more.
+            _ => mixer_off(),
+        }
     }
 
     pub fn hush(&self) {
@@ -219,6 +274,8 @@ struct Engine {
     /// Samples the mixer may be in the middle of for another moment.
     gone: Vec<(Arc<Pcm>, Instant)>,
     rate: f32,
+    /// The log says once whether the mixer really plays: a console without sound can't be looked into otherwise.
+    checked: bool,
     had_song: bool,
     /// The records that are to play, and those that have been read: where, which, how loud.
     discs: HashMap<[i32; 3], String>,
@@ -289,6 +346,7 @@ impl Engine {
             waiting: HashMap::new(),
             gone: Vec::new(),
             rate: 48000.0,
+            checked: false,
             had_song: false,
             discs: HashMap::new(),
             records: mpsc::channel(),
@@ -296,14 +354,9 @@ impl Engine {
     }
 
     fn run(mut self, rx: &Receiver<Say>) {
-        crate::sys::place(crate::sys::Core::Workers, 15);
-        unsafe {
-            if ax::is_init() == 0 {
-                let params = ax::InitParams { renderer: ax::InitRenderer::KHZ_48, frame_size: 0, pipeline: ax::InitPipeline::SINGLE };
-                ax::init_with_params(&params);
-            }
-            self.rate = ax::get_input_samples_per_sec() as f32;
-        }
+        // Before the drawing, which is on the same core: it is little work, every now and then.
+        crate::sys::place(crate::sys::Core::Draw, 15);
+        self.rate = unsafe { ax::get_input_samples_per_sec() } as f32;
         let (tx, jobs) = mpsc::channel::<Job>();
         let (out, path) = (self.done.0.clone(), self.path.clone());
         let _ = crate::sys::thread("decoder").spawn(move || {
@@ -334,12 +387,16 @@ impl Engine {
                         return;
                     }
                     Say::Rest(tx) => {
-                        self.stop(|_| true);
+                        let cut = self.cut();
                         let _ = tx.send(());
-                        // The next word ends the rest; a song that was cut off begins again soon.
+                        // The next word ends the rest; everything goes on from where it was.
                         next = rx.recv().ok();
-                        self.had_song = false;
-                        self.next_song = Some(Instant::now() + Duration::from_secs(3));
+                        self.checked = false;
+                        if !matches!(next, Some(Say::End(_) | Say::Rest(_))) {
+                            for (p, from) in cut {
+                                self.begin(p, from);
+                            }
+                        }
                         continue;
                     }
                     s => self.take(s),
@@ -450,8 +507,30 @@ impl Engine {
         });
     }
 
+    /// Stops everything, and says where each was.
+    fn cut(&mut self) -> Vec<(Playing, u32)> {
+        let list = self.playing.iter().map(|p| {
+            let mut o: Offsets = unsafe { core::mem::zeroed() };
+            unsafe { voice::get_offsets(p.voices[0], &mut o) };
+            let again = Playing { at: p.at, far: p.far, music: p.music, hum: p.hum.clone(), disc: p.disc, pitch: p.pitch, ..Playing::new(p.pcm.clone(), p.volume, p.what) };
+            (again, o.current_offset)
+        });
+        let list = list.collect();
+        self.stop(|_| true);
+        list
+    }
+
     /// Lets go of what has ended, follows what is far or near, and sees to the music.
     fn tidy(&mut self) {
+        if !self.checked
+            && let Some(p) = self.playing.iter().find(|p| p.begun.elapsed().as_millis() > 300)
+        {
+            let mut o: Offsets = unsafe { core::mem::zeroed() };
+            unsafe { voice::get_offsets(p.voices[0], &mut o) };
+            let over = unsafe { voice::is_running(p.voices[0]) } == 0;
+            crate::say!("{}", if over || o.current_offset > 0 { "the mixer plays" } else { "the mixer stands still: no sound" });
+            self.checked = true;
+        }
         self.playing.retain(|p| {
             let on = p.voices.iter().any(|v| unsafe { voice::is_running(*v) } != 0);
             if !on {
@@ -486,7 +565,7 @@ impl Engine {
             match song {
                 // The menu's song may be ready only once the game has begun.
                 Some(_) if name != self.tune.name && (self.tune.now || name == Tune::menu().name) => {}
-                Some(pcm) if self.loud.0 > 0.0 => self.begin(Arc::new(pcm), None, 1.0, 16.0, 1.0, true, (0xFFFF, 1)),
+                Some(pcm) if self.loud.0 > 0.0 => self.begin(Playing { music: true, ..Playing::new(Arc::new(pcm), 1.0, (0xFFFF, 1)) }, 0),
                 _ => self.next_song = Some(Instant::now() + Duration::from_secs(60)),
             }
         }
@@ -494,10 +573,7 @@ impl Engine {
             && self.discs.get(&r.at) == Some(&r.name)
         {
             let event = self.by_name.get(&r.name).copied().unwrap_or(0xFFFF);
-            self.begin(pcm, Some(r.at.map(|v| v as f32 + 0.5)), r.loud, 64.0, 1.0, false, (event, 2));
-            if let Some(p) = self.playing.last_mut() {
-                p.disc = Some(r.at);
-            }
+            self.begin(Playing { at: Some(r.at.map(|v| v as f32 + 0.5)), far: 64.0, disc: Some(r.at), ..Playing::new(pcm, r.loud, (event, 2)) }, 0);
         }
         let (name, (least, most)) = (self.tune.name.clone(), self.tune.waits);
         if self.next_song.is_some_and(|t| t <= Instant::now()) {
@@ -544,16 +620,8 @@ impl Engine {
         if s.hum.is_none() && s.asked.elapsed().as_millis() > 700 || s.hum.as_ref().is_some_and(|h| *h != self.hum) {
             return;
         }
-        let before = self.playing.len();
-        self.begin(pcm, s.at, if s.hum.is_some() { 0.0 } else { s.volume }, s.far, s.pitch, false, s.what);
-        if let Some(p) = self.playing.get_mut(before)
-            && s.hum.is_some()
-        {
-            p.hum = s.hum;
-            for v in &p.voices {
-                unsafe { voice::set_loop(*v, Loop::ENABLED) };
-            }
-        }
+        let volume = if s.hum.is_some() { 0.0 } else { s.volume };
+        self.begin(Playing { at: s.at, far: s.far, pitch: s.pitch, hum: s.hum, ..Playing::new(pcm, volume, s.what) }, 0);
     }
 
     /// One of an event's files, by weight, with its loudness, pitch and reach.
@@ -603,7 +671,7 @@ impl Engine {
                 return;
             }
         };
-        self.begin(pcm, at, volume, reach, (pitch * c.pitch).clamp(0.5, 2.0), false, (event, c.source));
+        self.begin(Playing { at, far: reach, pitch: (pitch * c.pitch).clamp(0.5, 2.0), ..Playing::new(pcm, volume, (event, c.source)) }, 0);
     }
 
     /// Remembers a decoded sound, and forgets those not heard for longest.
@@ -620,10 +688,9 @@ impl Engine {
         (0..3).map(|i| (p[i] - self.ear[i]).powi(2)).sum::<f32>().sqrt()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn begin(&mut self, pcm: Arc<Pcm>, at: Option<[f32; 3]>, volume: f32, far: f32, pitch: f32, music: bool, what: (u16, u8)) {
-        let mut voices = Vec::new();
-        for samples in &pcm.channels {
+    /// Plays it, from a sample on.
+    fn begin(&mut self, mut p: Playing, from: u32) {
+        for samples in &p.pcm.channels {
             unsafe {
                 let v = voice::acquire(Priority::NODROP, None, std::ptr::null_mut());
                 if v.is_null() {
@@ -633,24 +700,23 @@ impl Engine {
                 voice::set_type(v, voice::Type::Normal);
                 voice::set_ve(v, &VeData { volume: 0x8000, delta: 0 });
                 voice::set_src_type(v, SrcType::Linear);
-                voice::set_src_ratio(v, pcm.rate * pitch / self.rate);
+                voice::set_src_ratio(v, p.pcm.rate * p.pitch / self.rate);
                 let offsets = Offsets {
                     format: Format::PCM16,
-                    loop_flag: Loop::DISABLED,
+                    loop_flag: if p.hum.is_some() { Loop::ENABLED } else { Loop::DISABLED },
                     loop_offset: 0,
                     end_offset: samples.len() as u32 - 1,
-                    current_offset: 0,
+                    current_offset: from.min(samples.len() as u32 - 1),
                     data: samples.as_ptr().cast(),
                 };
                 voice::set_offsets(v, &offsets);
                 voice::end(v);
-                voices.push(v);
+                p.voices.push(v);
             }
         }
-        if voices.is_empty() {
+        if p.voices.is_empty() {
             return;
         }
-        let p = Playing { voices, pcm, at, volume, far, music, hum: None, what, disc: None };
         self.set_mix(&p);
         for v in &p.voices {
             unsafe {

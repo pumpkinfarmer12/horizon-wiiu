@@ -1497,10 +1497,14 @@ impl Game {
     /// Ends the connection; the network thread then says it is over.
     pub fn hang_up(&mut self) {
         // Nothing is sent after this (Cemu dies of writing to a closed socket).
-        if let Some(outbox) = self.outbox.take()
-            && let Ok(w) = outbox.lock()
-        {
-            w.shutdown();
+        let Some(outbox) = self.outbox.take() else { return };
+        // Somebody may be in the middle of sending to a server that doesn't listen: not waited for long.
+        for _ in 0..50 {
+            if let Ok(w) = outbox.try_lock() {
+                w.shutdown();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 

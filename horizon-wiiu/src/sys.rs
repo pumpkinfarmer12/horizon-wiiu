@@ -218,6 +218,10 @@ pub fn place(core: Core, priority: i32) {
         let me = thread::get_current();
         thread::set_priority(me, thread::Priority(priority));
         thread::set_affinity(me, cores);
+        // It counts from when the thread is next put on a core.
+        if cores.0 & (A::AFFINITY_CPU0.0 << cafe_sys::coreinit::core::get_core_id()) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 

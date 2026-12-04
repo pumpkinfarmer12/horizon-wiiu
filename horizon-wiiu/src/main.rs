@@ -274,6 +274,21 @@ impl Script {
     }
 }
 
+/// What the system tells a game when HOME is pressed and, three seconds later, pressed again, or the game closed
+/// from there. Cemu has no HOME menu, so a demo build says it itself.
+fn home_button(close: bool) {
+    use cafe_sys::coreinit::message_queue::{self as queue, Message, MessageFlags, SystemMessage};
+    let tell = |what: SystemMessage| {
+        let mut message = Message { args: [what.0, 0, 0], ..Default::default() };
+        unsafe { queue::send(queue::get_system_message_queue(), &mut message, MessageFlags::NONE) };
+    };
+    tell(SystemMessage::RELEASE_FOREGROUND);
+    sys::thread("home").spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        tell(if close { SystemMessage::EXIT } else { SystemMessage::ACQUIRED_FOREGROUND });
+    }).unwrap();
+}
+
 /// The moving textures' places: which layer each shows now.
 fn moving(list: &[pack::Moving], tick: u32) -> things::Moving {
     let mut out = [0.0; terrain::MOVING];
@@ -462,14 +477,18 @@ fn main() {
             // The system takes the console: for the HOME menu, or for good. Everything of ours lies
             // still first; threads that go on meshing or mixing meanwhile can stop the console dead.
             let last = unsafe { proc_ui::in_shutdown() } != 0;
+            // Each step is in the log before it is taken: should one stop the console, it is the last line.
             say!("the system takes the screens{}", if last { " for good" } else { "" });
             sys::flush();
             let still = sys::rest();
-            sound.rest();
             if last {
                 game.hang_up();
                 sound.end();
+            } else {
+                sound.rest();
             }
+            say!("quiet");
+            sys::flush();
             gfx.release();
             foreground = false;
             say!("gave them up{}", if still { "" } else { ", with somebody still at work" });
@@ -483,6 +502,7 @@ fn main() {
         if !foreground {
             gfx.acquire();
             foreground = true;
+            sound.wake();
             sys::wake();
             // The server was silent to us, but we weren't listening either.
             net::HEARD.store(sys::seconds(), std::sync::atomic::Ordering::Relaxed);
@@ -496,16 +516,8 @@ fn main() {
             }
         }
 
-        // What the console does to us when something else is opened over the game.
         if DEMO && script.held.trigger.contains(vpad::Button::STICK_R) {
-            let still = sys::rest();
-            sound.rest();
-            gfx.release();
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            gfx.acquire();
-            sys::wake();
-            say!("everybody lay still: {still}");
-            say!("gave up the screens and took them back");
+            home_button(script.held.hold.contains(vpad::Button::ZL));
         }
         parts.start();
         while let Ok(msg) = net.try_recv() {
@@ -1273,21 +1285,31 @@ fn main() {
         }
     }
     say!("exiting");
-    // In order: nobody talks to the server, the mixer or the card any more when they go.
-    game.hang_up();
+    sys::flush();
+    // In order: nobody talks to the server, the mixer or the card any more when they go. (Closed from the HOME
+    // menu, the game is in the background: there is no network then, and the system ends the connection.)
     sys::rest();
+    if foreground {
+        game.hang_up();
+    }
     sound.end();
     // ProcUI releases the foreground before EXITING; if it didn't, give MEM1 back here.
     if foreground {
         gfx.release();
     }
-    unsafe {
-        cafe_sys::sndcore2::quit();
-        cafe_sys::gx2::state::shutdown();
-        proc_ui::shutdown();
-    }
-    say!("gone");
+    say!("shutting down the graphics");
     sys::flush();
+    unsafe {
+        cafe_sys::gx2::state::shutdown();
+        say!("shutting down ProcUI");
+        sys::flush();
+        proc_ui::shutdown();
+        say!("gone");
+        sys::flush();
+        // Not by returning: that would give back piece by piece what the graphics were made of, after their end,
+        // and wake the threads that wait for more to do.
+        cafe_sys::coreinit::exit::exit(0)
+    }
 }
 
 /// What changes slowly in how things are seen: how used the eye is to water (ticks), how thick rain
