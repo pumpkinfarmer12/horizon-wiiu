@@ -798,8 +798,11 @@ fn main() {
         } else if let Some(credits) = &mut game.credits {
             credits.input(&now_controls);
             if credits.done {
+                // After the poem the server waits; from the menu, back to it.
+                if credits.poem {
+                    game.respawn();
+                }
                 game.credits = None;
-                game.respawn();
             }
         } else if sheets.is_open() {
             let wish = sheets.input(&now_controls, dt);
@@ -901,6 +904,8 @@ fn main() {
                     *text::BINDS.write().unwrap() = Some(config.binds);
                 }
                 Some(Wish::Custom) => sheets.open_addition(),
+                Some(Wish::Credits) => game.credits = Some(credits::Credits::new(false)),
+                Some(Wish::Link(url)) => sheets.link(url),
                 Some(Wish::Advancements) => {
                     let p = game.advancements.show();
                     game.says(p);
@@ -1060,8 +1065,8 @@ fn main() {
         let biome = blended(&w, camera.eye, &biome_looks, &server_biomes);
         let of = |b: &pack::Biome| if b.music.is_empty() { "music.game".to_string() } else { b.music.clone() };
         sound.tune(match () {
-            _ if !playing => sound::Tune::menu(),
             _ if game.credits.is_some() => sound::Tune { now: true, ..sound::Tune::game(credits::Credits::MUSIC) },
+            _ if !playing => sound::Tune::menu(),
             _ if skybox == Skybox::End => sound::Tune { now: true, ..sound::Tune::game(if game.overlay.fights_dragon() { "music.dragon" } else { "music.end" }) },
             _ if eye_in == EyeIn::Water && biome.as_ref().is_some_and(|b| b.name.contains("ocean") || b.name.contains("river")) => sound::Tune::game("music.under_water"),
             _ if game.game_mode == 1 && skybox == Skybox::Overworld => sound::Tune::game("music.creative"),
@@ -1246,12 +1251,12 @@ fn main() {
                 figures = !list.is_empty();
                 entity_renderer.figures(&list, (&entity_types[player_type], my_looks, my_uuid), &worn, game.screens.tome(), &entities, &scene, &mut draw);
             }
-            if let Some(credits) = &game.credits {
-                credits.backdrop(&mut draw, &images, &interface, age as f32 + t);
-                figures = true;
-            }
         } else {
             panorama(&mut draw, &images, begun.elapsed().as_secs_f32());
+        }
+        if let Some(credits) = game.credits.as_ref().filter(|c| c.poem) {
+            credits.backdrop(&mut draw, &images, &interface, age as f32 + t);
+            figures = true;
         }
         drop(w);
         for ([x, y], pixels) in entity_renderer.mobs.painted() {
@@ -1262,7 +1267,7 @@ fn main() {
         }
         game.maps.borrow_mut().upload(&images);
         draw.finish();
-        if playing && let Some(credits) = &mut game.credits {
+        if let Some(credits) = &mut game.credits {
             canvas.before();
             credits.draw(&mut canvas, &words, &game.me.0, &edges, dt);
         }
@@ -1278,7 +1283,7 @@ fn main() {
                 game.advancements.draw(c, dt);
             } else if game.stats.open {
                 game.stats.draw(c);
-            } else if menu_open {
+            } else if menu_open && game.credits.is_none() {
                 front.draw(c, &config, playing);
             }
             if let Some((keyboard, what)) = &typing {

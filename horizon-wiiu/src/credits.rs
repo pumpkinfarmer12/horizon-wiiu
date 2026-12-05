@@ -30,7 +30,8 @@ const COLORS: [[f32; 3]; 16] = [
 ];
 
 pub struct Credits {
-    poem: bool,
+    /// After leaving the End; else from the menu.
+    pub poem: bool,
     /// Made the first time it is drawn, when there is a font to measure with.
     lines: Vec<(String, bool)>,
     made: bool,
@@ -95,21 +96,13 @@ impl Credits {
         self.speed = if fast { speed * (5.0 + mods * 15.0) } else { speed } * way;
     }
 
-    /// The background, in the figures' pass: the End portal's stars for the poem, else the menu's
-    /// dirt moving at half the speed. `time`: the world's age in ticks.
+    /// The poem's background, in the figures' pass: the End portal's stars. `time`: the world's age
+    /// in ticks.
     pub fn backdrop(&self, draw: &mut Draw, images: &Images, atlas: &Interface, time: f32) {
         draw.phase(Phase::Figure);
         let corners = [[0.0, 0.0], [WIDTH, 0.0], [WIDTH, HEIGHT], [0.0, HEIGHT]];
         let at = |i: usize| [corners[i][0], corners[i][1], -1.0];
         let rgb = |c: [f32; 3]| [(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255];
-        if !self.poem {
-            let Some(img) = images.own("menu") else { return };
-            let size = images.size(img).0 as f32;
-            // 32 of the screen's pixels to a tile.
-            let down = (self.scroll * 0.5 / 2.0).rem_euclid(size);
-            draw.quad(img, Mode::Blend, std::array::from_fn(|i| Vertex::of(at(i), corners[i][0] / 2.0, corners[i][1] / 2.0 + down, WHITE)));
-            return;
-        }
         let [u, v] = atlas.sprites.get("white").map_or([0.0; 2], |s| [f32::from(s.at[0]) + 2.0, f32::from(s.at[1]) + 2.0]);
         draw.quad(Img::Atlas, Mode::Blend, std::array::from_fn(|i| Vertex::of(at(i), u, v, [0, 0, 0, 255])));
         // Where on the screen, 0 to 1 and up from the bottom, as the shader's projection has it.
@@ -149,6 +142,11 @@ impl Credits {
         // tick: done once all of it has gone by.
         if self.scroll > (self.lines.len() * 12) as f32 + HEIGHT * 2.0 + 24.0 {
             self.done = true;
+        }
+        // Else the menu's: gui/menu_background is a quarter black all over, so its moving shows
+        // nothing (and Java blurs what is under it).
+        if !self.poem {
+            c.rect(0.0, 0.0, WIDTH, HEIGHT, [0, 0, 0, 64]);
         }
         c.vignette(vignette, 1.0, 0.0);
         let x = (WIDTH / 2.0).floor() - 128.0;

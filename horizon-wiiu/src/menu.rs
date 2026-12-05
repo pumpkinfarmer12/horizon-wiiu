@@ -29,6 +29,8 @@ pub enum Page {
     Sounds,
     Chat,
     Access,
+    /// Credits & Attribution.
+    Attribution,
     /// The game menu.
     Pause,
     Connecting,
@@ -54,6 +56,10 @@ pub enum Wish {
     Custom,
     Advancements,
     Statistics,
+    /// The credits, without the poem.
+    Credits,
+    /// A page on the web.
+    Link(&'static str),
     /// Back to the console's own menu.
     Quit,
 }
@@ -79,6 +85,10 @@ pub enum Typing {
 enum Id {
     /// Not there yet.
     Singleplayer,
+    Attribution,
+    Credits,
+    Attributions,
+    Licenses,
     Quit,
     Multiplayer,
     Options,
@@ -411,10 +421,19 @@ impl Front {
                 add(Id::Fov, x, y, 150.0, format!("FOV: {fov}"), Look::Slider((config.fov - 30.0) / 80.0));
                 let (x, y) = two(1, 44.0);
                 add(Id::Account, x, y, 150.0, format!("Account: {}", account::player(&config.name).map_or("Not signed in".into(), |p| p.0)), Look::Button);
-                let list = [(Id::Sounds, "Music & Sounds..."), (Id::Video, "Video Settings..."), (Id::Controls, "Controls..."), (Id::Chat, "Chat Settings..."), (Id::Access, "Accessibility Settings...")];
+                let list = [(Id::Sounds, "Music & Sounds..."), (Id::Video, "Video Settings..."), (Id::Controls, "Controls..."), (Id::Chat, "Chat Settings..."), (Id::Access, "Accessibility Settings..."), (Id::Attribution, "Credits & Attribution...")];
                 for (i, (id, label)) in list.into_iter().enumerate() {
                     let (x, y) = two(i, 80.0);
                     add(id, x, y, 150.0, label.into(), Look::Button);
+                }
+                add(Id::Done, mid - 100.0, HEIGHT - 28.0, 200.0, "Done".into(), Look::Button);
+            }
+            Page::Attribution => {
+                // CreditsAndAttributionScreen: three in a column, eight apart, in the middle.
+                let top = (HEIGHT / 2.0).floor() - 38.0;
+                let list = [(Id::Credits, "Credits"), (Id::Attributions, "Attribution"), (Id::Licenses, "Licenses")];
+                for (i, (id, label)) in list.into_iter().enumerate() {
+                    add(id, mid - 105.0, top + i as f32 * 28.0, 210.0, label.into(), Look::Button);
                 }
                 add(Id::Done, mid - 100.0, HEIGHT - 28.0, 200.0, "Done".into(), Look::Button);
             }
@@ -689,6 +708,10 @@ impl Front {
             Id::Sounds => self.open(Page::Sounds),
             Id::Chat => self.open(Page::Chat),
             Id::Access => self.open(Page::Access),
+            Id::Attribution => self.open(Page::Attribution),
+            Id::Credits => return Some(Wish::Credits),
+            Id::Attributions => return Some(Wish::Link("https://aka.ms/MinecraftJavaAttribution")),
+            Id::Licenses => return Some(Wish::Link("https://aka.ms/MinecraftJavaLicenses")),
             Id::Buttons => {
                 self.row = 0;
                 self.open(Page::Buttons(None));
@@ -808,6 +831,7 @@ impl Front {
             Page::Access => "Accessibility Settings",
             Page::Sounds => "Music & Sound Options",
             Page::Pause => "Game Menu",
+            Page::Attribution => "Credits and Attribution",
             _ => "",
         };
         let list = matches!(self.page, Page::Servers | Page::Options | Page::Account | Page::Video | Page::Controls | Page::Buttons(_) | Page::Sounds | Page::Chat | Page::Access);

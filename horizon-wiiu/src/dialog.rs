@@ -832,6 +832,12 @@ impl Sheets {
     }
 
     /// A dialog of our own.
+    /// Where a link goes, for opening elsewhere (ConfirmLinkScreen).
+    pub fn link(&mut self, url: &str) {
+        let done = Button::plain(self.word("gui.done"), 150.0, None);
+        self.own("Open this on another device".into(), format!("\n§n{url}§r\n\n§7The Wii U can't open web pages from inside the game."), vec![done]);
+    }
+
     fn own(&mut self, title: String, text: String, footer: Vec<Button>) {
         let dialog = Dialog {
             title,
@@ -868,8 +874,7 @@ impl Sheets {
                 Some(Wish::Clicked)
             }
             Some(Click::Url(url)) => {
-                let done = Button::plain(self.word("gui.done"), 150.0, None);
-                self.own("Open this on another device".into(), format!("\n§n{url}§r\n\n§7The Wii U can't open web pages from inside the game."), vec![done]);
+                self.link(&url);
                 Some(Wish::Clicked)
             }
             Some(Click::Other | Click::Page(_)) | None => Some(Wish::Clicked),
