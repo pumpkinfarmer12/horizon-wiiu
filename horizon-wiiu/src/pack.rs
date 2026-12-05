@@ -275,6 +275,8 @@ pub struct Physics {
     pub answers: bool,
     /// Ladders, vines.
     pub climbable: bool,
+    /// It has a screen (chests, furnaces, crafting tables): a spectator's crosshair shows on it.
+    pub menu: bool,
     pub odd: Odd,
     /// Its shapes stand off the middle as its model does (see [`stray`]).
     pub strays: u8,
@@ -1006,6 +1008,7 @@ impl Pack {
                 liquid: head[2] & 4 != 0,
                 answers: head[2] & 8 != 0,
                 climbable: head[2] & 16 != 0,
+                menu: head[2] & 32 != 0,
                 odd: match head[18] {
                     n @ 12..16 => Odd::Bed(n - 12),
                     n @ 16..20 => Odd::Straw(n - 16),

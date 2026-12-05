@@ -16,6 +16,15 @@ pub fn refuses(m: &Mob, game_time: i64) -> bool {
     sitting || time < STAND_UP
 }
 
+/// `Camel.tickRidden` on the rider's side: going forward stands it up,
+/// unless it is still sitting down.
+pub fn stand_up(m: &mut Mob, game_time: i64) {
+    let (time, sitting) = client_pose(m, game_time);
+    if sitting && time >= SIT_DOWN {
+        set_synced_pose_tick(m, game_time);
+    }
+}
+
 /// `Camel.setupAnimationStates` for a pose time and whether it sits.
 fn animation_states(m: &mut Mob, pose_time: i64, sitting: bool) {
     let age = m.age as f32;

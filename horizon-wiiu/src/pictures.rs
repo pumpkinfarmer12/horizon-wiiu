@@ -113,6 +113,8 @@ pub fn skin(slot: u8, pixels: &[u8]) {
         && pixels.len() >= HEAD
     {
         m.skins.insert(18 + u16::from(slot), pixels[..HEAD].to_vec());
+        // Its face is made again.
+        m.places.remove(&(i32::MIN, 18 + u16::from(slot)));
     }
 }
 
@@ -317,17 +319,56 @@ pub fn at(id: i32) -> [f32; 3] {
         m.places.insert(key, u16::MAX);
         return s.own(item);
     };
-    let most = ROWS as u16 * (s.width / CELL) as u16;
-    if m.next == most {
-        // They start again; what is still seen comes back in a moment.
-        m.places.clear();
-        m.next = 0;
+    there(m.put(s, key, px))
+}
+
+impl Made {
+    /// A new picture's spare place.
+    fn put(&mut self, s: &Sheet, key: (i32, u16), px: Vec<u8>) -> u16 {
+        let most = ROWS as u16 * (s.width / CELL) as u16;
+        if self.next == most {
+            // They start again; what is still seen comes back in a moment.
+            self.places.clear();
+            self.next = 0;
+        }
+        let n = self.next;
+        self.next += 1;
+        self.places.insert(key, n);
+        self.wanted.push((n, px));
+        n
     }
-    let n = m.next;
-    m.next += 1;
-    m.places.insert(key, n);
-    m.wanted.push((n, px));
-    there(n)
+}
+
+/// Where a skin's face is (its front with the hat's over it), made when first wanted.
+pub fn face(skin: u16) -> Option<[f32; 3]> {
+    let s = SHEET.get()?;
+    let mut m = MADE.lock().ok()?;
+    let m = m.as_mut()?;
+    let n = if skin < 18 { skin } else { 18 + (skin - 18) % crate::skins::ROOM as u16 };
+    let key = (i32::MIN, n);
+    let there = |n: u16| {
+        let [x, y] = s.cell(s.spare + usize::from(n));
+        [x as f32, y as f32, CELL as f32]
+    };
+    if let Some(n) = m.places.get(&key) {
+        return Some(there(*n));
+    }
+    if m.new >= A_FRAME {
+        return None;
+    }
+    let skin = m.skins.get(&n)?;
+    m.new += 1;
+    let texel = |x: usize, y: usize| -> [f32; 4] { std::array::from_fn(|i| f32::from(skin[(y * 64 + x) * 4 + i]) / 255.0) };
+    let px = (0..CELL * CELL)
+        .flat_map(|k| {
+            let (u, v) = (k % CELL * 8 / CELL, k / CELL * 8 / CELL);
+            let mut out = texel(8 + u, 8 + v);
+            out[3] = 1.0;
+            over(&mut out, texel(40 + u, 8 + v), [1.0; 3]);
+            out.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+        })
+        .collect();
+    Some(there(m.put(s, key, px)))
 }
 
 /// A dial's hand: it follows with a swing (NeedleDirectionHelper).

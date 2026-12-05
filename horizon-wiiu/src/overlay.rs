@@ -61,16 +61,23 @@ struct Boss {
 struct Objective {
     title: String,
     format: Option<NumberFormat>,
+    /// Shown as hearts in the list of players (ObjectiveCriteria.RenderType.HEARTS).
+    hearts: bool,
     /// By owner: the score, and what to call it.
     scores: HashMap<String, (i32, Option<String>, Option<NumberFormat>)>,
 }
 
 #[derive(Default)]
-struct Team {
+pub struct Team {
+    pub display: String,
     prefix: String,
     suffix: String,
-    color: Option<i32>,
-    players: Vec<String>,
+    pub color: Option<i32>,
+    pub players: Vec<String>,
+    /// Team.Visibility of its names: 0 always, 1 never, 2 not to other teams, 3 not to its own.
+    names: i32,
+    /// Its players see each other when invisible.
+    sees_invisible: bool,
 }
 
 /// A player in the list.
@@ -80,6 +87,17 @@ pub struct Listed {
     pub latency: i32,
     pub spectator: bool,
     pub listed: bool,
+    /// Where it goes in the list, highest first.
+    pub order: i32,
+    pub hat: bool,
+}
+
+/// PlayerTabOverlay.HealthState: hearts that blink when they change, and show the change a second later.
+struct Health {
+    shown: i32,
+    last: i32,
+    changed: u32,
+    blink_until: u32,
 }
 
 pub struct Overlay {
@@ -102,7 +120,8 @@ pub struct Overlay {
     gained: u32,
     pub waypoints: Waypoints,
     /// Those on the locator bar this frame.
-    pub dots: Vec<locator::Dot>,
+    /// Set while the world is drawn, which looks at the rest.
+    pub dots: std::cell::RefCell<Vec<locator::Dot>>,
     pub effects: HashMap<i32, Effect>,
     chat: VecDeque<(String, Instant)>,
     action_bar: Option<(String, Instant)>,
@@ -126,8 +145,21 @@ pub struct Overlay {
     title_times: (u32, u32, u32),
     bosses: Vec<(u128, Boss)>,
     objectives: HashMap<String, Objective>,
-    sidebar: String,
-    teams: HashMap<String, Team>,
+    /// The objective in each display slot (DisplaySlot: 0 the list, 1 the sidebar, 2 below names, 3 on
+    /// the sidebar of each team colour).
+    slots: HashMap<i32, String>,
+    /// The server checks accounts, so players' faces are shown.
+    pub online: bool,
+    /// The player's own name.
+    pub me: String,
+    /// The list of players is up.
+    pub list_open: bool,
+    healths: HashMap<u128, Health>,
+    pub teams: HashMap<String, Team>,
+    /// A spectator's hotbar.
+    pub spectate: crate::spectate::Spectate,
+    /// Players' skins by UUID, for their faces.
+    pub skins: HashMap<u128, crate::skins::Skin>,
     pub players: HashMap<u128, Listed>,
     header: String,
     footer: String,
@@ -156,7 +188,7 @@ impl Overlay {
             experience: (0.0, 0),
             gained: 0,
             waypoints: Waypoints::default(),
-            dots: Vec::new(),
+            dots: Default::default(),
             effects: HashMap::new(),
             chat: VecDeque::new(),
             action_bar: None,
@@ -175,8 +207,14 @@ impl Overlay {
             title_times: (10, 70, 20),
             bosses: Vec::new(),
             objectives: HashMap::new(),
-            sidebar: String::new(),
+            slots: HashMap::new(),
+            online: false,
+            me: String::new(),
+            list_open: false,
+            healths: HashMap::new(),
             teams: HashMap::new(),
+            spectate: Default::default(),
+            skins: HashMap::new(),
             players: HashMap::new(),
             header: String::new(),
             footer: String::new(),
@@ -273,6 +311,7 @@ impl Overlay {
 
     pub fn tick(&mut self) {
         self.tick += 1;
+        self.tick_healths();
         // Player.tick's sleepCounter: it darkens for a hundred ticks, and goes in ten.
         let asleep = self.bed.is_some();
         self.sleep = match self.sleep {
@@ -374,15 +413,20 @@ impl Overlay {
             }
             P::BossEvent(p) => self.boss(p, words),
             P::SetObjective(p) => match p.display {
-                Some((title, _, format)) => {
+                Some((title, kind, format)) => {
                     let o = self.objectives.entry(p.name).or_default();
-                    (o.title, o.format) = (rich(&title, words), format);
+                    (o.title, o.format, o.hearts) = (rich(&title, words), format, kind == 1);
                 }
                 None => {
                     self.objectives.remove(&p.name);
                 }
             },
-            P::SetDisplayObjective(p) if p.slot == 1 => self.sidebar = p.objective,
+            P::SetDisplayObjective(p) if p.objective.is_empty() => {
+                self.slots.remove(&p.slot);
+            }
+            P::SetDisplayObjective(p) => {
+                self.slots.insert(p.slot, p.objective);
+            }
             P::SetScore(p) => {
                 let display = p.display.map(|d| rich(&d, words));
                 self.objectives.entry(p.objective).or_default().scores.insert(p.owner, (p.score, display, p.number_format));
@@ -399,19 +443,27 @@ impl Overlay {
                     self.teams.remove(&p.name);
                     return None;
                 }
-                let t = self.teams.entry(p.name).or_default();
+                let t = self.teams.entry(p.name.clone()).or_default();
                 if let Some(q) = p.parameters {
-                    (t.prefix, t.suffix, t.color) = (rich(&q.prefix, words), rich(&q.suffix, words), q.color);
+                    (t.display, t.prefix, t.suffix, t.color) = (rich(&q.display_name, words), rich(&q.prefix, words), rich(&q.suffix, words), q.color);
+                    (t.names, t.sees_invisible) = (q.name_tag_visibility, q.options & 2 != 0);
                 }
-                match p.method {
-                    4 => t.players.retain(|n| !p.players.contains(n)),
-                    _ => t.players.extend(p.players),
+                if p.method == 4 {
+                    t.players.retain(|n| !p.players.contains(n));
+                } else {
+                    // Scoreboard.addPlayerToTeam: one team at a time.
+                    for (_, o) in self.teams.iter_mut().filter(|(n, _)| **n != p.name) {
+                        o.players.retain(|n| !p.players.contains(n));
+                    }
+                    if let Some(t) = self.teams.get_mut(&p.name) {
+                        t.players.extend(p.players);
+                    }
                 }
             }
             P::TabList(p) => (self.header, self.footer) = (rich(&p.header, words), rich(&p.footer, words)),
             P::PlayerInfoUpdate(p) => {
                 for e in p.entries {
-                    let l = self.players.entry(e.uuid).or_insert_with(|| Listed { name: String::new(), display: None, latency: 0, spectator: false, listed: false });
+                    let l = self.players.entry(e.uuid).or_insert_with(|| Listed { name: String::new(), display: None, latency: 0, spectator: false, listed: false, order: 0, hat: true });
                     if let Some(n) = e.name {
                         l.name = n;
                     }
@@ -423,6 +475,12 @@ impl Overlay {
                     }
                     if let Some(on) = e.listed {
                         l.listed = on;
+                    }
+                    if let Some(n) = e.list_order {
+                        l.order = n;
+                    }
+                    if let Some(h) = e.show_hat {
+                        l.hat = h;
                     }
                     if let Some(d) = e.display_name {
                         l.display = d.map(|t| rich(&t, words));
@@ -532,6 +590,55 @@ impl Overlay {
         }
     }
 
+    /// The players' hearts in the list (PlayerTabOverlay.HealthState.update), while it is up.
+    fn tick_healths(&mut self) {
+        if !self.list_open {
+            self.healths.clear();
+            return;
+        }
+        let Some(o) = self.slots.get(&0).and_then(|n| self.objectives.get(n)).filter(|o| o.hearts) else { return };
+        let now = self.tick;
+        self.healths.retain(|u, _| self.players.get(u).is_some_and(|l| l.listed));
+        for (u, l) in self.players.iter().filter(|(_, l)| l.listed) {
+            let Some(&(score, ..)) = o.scores.get(&l.name) else { continue };
+            let h = self.healths.entry(*u).or_insert(Health { shown: score, last: score, changed: now, blink_until: 0 });
+            if score != h.last {
+                h.blink_until = now + if score < h.last { 20 } else { 10 };
+                (h.last, h.changed) = (score, now);
+            }
+            if now - h.changed > 20 {
+                h.shown = score;
+            }
+        }
+    }
+
+    /// A player's name over its head, with its team's colours, if its team lets it be seen
+    /// (LivingEntityRenderer.shouldShowName); and `near` (within ten blocks), the score below it
+    /// (AvatarRenderer).
+    pub fn tag(&self, name: &str, invisible: bool, near: bool) -> Option<(String, Option<String>)> {
+        let team = |n: &str| self.teams.values().find(|t| t.players.iter().any(|p| p == n));
+        let (theirs, mine) = (team(name), team(&self.me));
+        let same = matches!((theirs, mine), (Some(a), Some(b)) if std::ptr::eq(a, b));
+        // Entity.isInvisibleTo: spectators see everyone, and teammates may.
+        let watching = self.players.values().any(|l| l.name == self.me && l.spectator);
+        let seen = !invisible || watching || same && theirs.is_some_and(|t| t.sees_invisible);
+        let shows = match (theirs.map(|t| t.names), mine) {
+            (Some(1), _) => false,
+            (Some(2), Some(_)) => same && (theirs.is_some_and(|t| t.sees_invisible) || seen),
+            (Some(3), Some(_)) => !same && seen,
+            _ => seen,
+        };
+        if !shows {
+            return None;
+        }
+        let score = self.slots.get(&2).and_then(|n| self.objectives.get(n)).filter(|_| near).map(|o| {
+            // ReadOnlyScoreInfo.safeFormatValue: no score is a nought.
+            let (n, format) = o.scores.get(name).map_or((0, None), |s| (s.0, s.2.as_ref()));
+            format!("{}§r {}", score_text(n, format.or(o.format.as_ref()), ""), o.title)
+        });
+        Some((self.with_team(name), score))
+    }
+
     /// The name of a score's owner with its team's colours.
     fn with_team(&self, name: &str) -> String {
         match self.teams.values().find(|t| t.players.iter().any(|p| p == name)) {
@@ -545,7 +652,10 @@ impl Overlay {
 
     /// Gui.displayScoreboardSidebar.
     fn draw_sidebar(&self, c: &mut Canvas) {
-        let Some(o) = self.objectives.get(&self.sidebar) else { return };
+        // Gui.displayScoreboardSidebar: the player's team colour's own, else everyone's.
+        let color = self.teams.values().find(|t| t.players.contains(&self.me)).and_then(|t| t.color).filter(|c| (0..16).contains(c));
+        let slot = color.map(|c| 3 + c).filter(|s| self.slots.contains_key(s)).unwrap_or(1);
+        let Some(o) = self.slots.get(&slot).and_then(|n| self.objectives.get(n)) else { return };
         let mut rows: Vec<(&String, &(i32, Option<String>, Option<NumberFormat>))> = o.scores.iter().filter(|(n, _)| !n.starts_with('#')).collect();
         rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
         rows.truncate(15);
@@ -553,11 +663,7 @@ impl Overlay {
             .into_iter()
             .map(|(owner, (score, display, format))| {
                 let name = display.clone().unwrap_or_else(|| self.with_team(owner));
-                let number = match format.as_ref().or(o.format.as_ref()) {
-                    Some(NumberFormat::Blank) => String::new(),
-                    Some(NumberFormat::Fixed(t)) => rich(t, &Words::new()),
-                    _ => format!("§c{score}"),
-                };
+                let number = score_text(*score, format.as_ref().or(o.format.as_ref()), "§c");
                 (name, number)
             })
             .collect();
@@ -579,46 +685,144 @@ impl Overlay {
 
     /// PlayerTabOverlay: everyone on the server.
     pub fn draw_players(&self, c: &mut Canvas) {
-        let mut list: Vec<&Listed> = self.players.values().filter(|l| l.listed).collect();
-        list.sort_by_key(|l| (l.spectator, l.name.to_lowercase()));
+        let team = |name: &str| self.teams.iter().find(|(_, t)| t.players.iter().any(|p| p == name));
+        // PLAYER_COMPARATOR: by list order, highest first, spectators last, then by team and name.
+        let mut list: Vec<(&u128, &Listed)> = self.players.iter().filter(|(_, l)| l.listed).collect();
+        list.sort_by(|(_, a), (_, b)| {
+            let side = |l: &Listed| team(&l.name).map_or("", |t| t.0.as_str());
+            b.order.cmp(&a.order).then(a.spectator.cmp(&b.spectator)).then_with(|| side(a).cmp(side(b))).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         list.truncate(80);
-        let names: Vec<String> = list.iter().map(|l| l.display.clone().unwrap_or_else(|| self.with_team(&l.name))).collect();
+        // getNameForDisplay: in italics for a spectator.
+        let names: Vec<String> = list
+            .iter()
+            .map(|(_, l)| {
+                let name = l.display.clone().unwrap_or_else(|| self.with_team(&l.name));
+                if l.spectator { format!("§o{}", name.replace("§r", "§r§o")) } else { name }
+            })
+            .collect();
+        let objective = self.slots.get(&0).and_then(|n| self.objectives.get(n));
+        let scores: Vec<Option<(i32, String)>> = list
+            .iter()
+            .map(|(_, l)| {
+                let o = objective?;
+                let (score, _, format) = o.scores.get(&l.name)?;
+                Some((*score, if o.hearts { String::new() } else { score_text(*score, format.as_ref().or(o.format.as_ref()), "§e") }))
+            })
+            .collect();
+        let space = c.width(" ");
+        let name_w = names.iter().map(|n| c.width(n)).fold(0.0, f32::max);
+        let score_w = scores.iter().flatten().map(|(_, t)| c.width(t)).filter(|w| *w > 0.0).map(|w| w + space).fold(0.0, f32::max);
+        let n = list.len();
         let mut columns = 1;
-        while names.len().div_ceil(columns) > 20 {
+        let mut rows = n;
+        while rows > 20 {
             columns += 1;
+            rows = n.div_ceil(columns);
         }
-        let rows = names.len().div_ceil(columns);
-        let wide = (names.iter().map(|n| c.width(n)).fold(40.0, f32::max) + 14.0).min((WIDTH - 50.0) / columns as f32);
-        let all = wide * columns as f32 + (columns - 1) as f32 * 5.0;
-        let x0 = ((WIDTH - all) / 2.0).floor();
-        let mut y = 10.0;
+        let face = if self.online { 9.0 } else { 0.0 };
+        let room = match objective {
+            Some(o) if o.hearts => 90.0,
+            Some(_) => score_w,
+            None => 0.0,
+        };
+        let cols = columns as f32;
+        let wide = ((cols * (face + name_w + room + 13.0)).min(WIDTH - 50.0) / cols).floor();
+        let mut all = wide * cols + (cols - 1.0) * 5.0;
+        let x0 = (WIDTH / 2.0).floor() - ((wide * cols + (cols - 1.0) * 5.0) / 2.0).floor();
         let (head, foot) = (c.wrap(&self.header, WIDTH - 50.0), c.wrap(&self.footer, WIDTH - 50.0));
+        let shown = |lines: &[String]| lines.iter().any(|l| !l.is_empty());
+        for l in head.iter().filter(|_| shown(&head)).chain(foot.iter().filter(|_| shown(&foot))) {
+            all = all.max(c.width(l));
+        }
+        let half = (all / 2.0).floor();
+        let mid = (WIDTH / 2.0).floor();
+        let mut y = 10.0;
         let block = |c: &mut Canvas, lines: &[String], y: &mut f32| {
-            if lines.iter().all(|l| l.is_empty()) {
-                return;
-            }
-            let w = lines.iter().map(|l| c.width(l)).fold(all, f32::max);
-            c.rect((WIDTH - w) / 2.0 - 1.0, *y - 1.0, w + 2.0, lines.len() as f32 * 9.0 + 1.0, [0, 0, 0, 128]);
+            c.rect(mid - half - 1.0, *y - 1.0, half * 2.0 + 2.0, lines.len() as f32 * 9.0 + 1.0, [0, 0, 0, 128]);
             for l in lines {
-                c.centred(l, *y, WHITE);
+                c.text(l, mid - (c.width(l) / 2.0).floor(), *y, WHITE);
                 *y += 9.0;
             }
-            *y += 1.0;
         };
-        block(c, &head, &mut y);
-        c.rect(x0 - 1.0, y - 1.0, all + 2.0, rows as f32 * 9.0 + 1.0, [0, 0, 0, 128]);
-        for (i, (l, name)) in list.iter().zip(&names).enumerate() {
-            let (x, y) = (x0 + (i / rows) as f32 * (wide + 5.0), y + (i % rows) as f32 * 9.0);
+        if shown(&head) {
+            block(c, &head, &mut y);
+            y += 1.0;
+        }
+        c.rect(mid - half - 1.0, y - 1.0, half * 2.0 + 2.0, rows as f32 * 9.0 + 1.0, [0, 0, 0, 128]);
+        for (i, ((uuid, l), name)) in list.iter().zip(&names).enumerate() {
+            let (col, row) = ((i / rows.max(1)) as f32, (i % rows.max(1)) as f32);
+            let (mut x, y) = (x0 + col * wide + col * 5.0, y + row * 9.0);
             c.rect(x, y, wide, 8.0, [255, 255, 255, 32]);
-            c.text(name, x + 1.0, y, if l.spectator { [255, 255, 255, 144] } else { WHITE });
+            if self.online {
+                let skin = self.skins.get(uuid).map_or_else(|| crate::skins::default(**uuid), |s| s.number());
+                c.face(skin, x, y, 8.0, WHITE);
+                x += 9.0;
+            }
+            c.text(name, x, y, if l.spectator { [255, 255, 255, 144] } else { WHITE });
+            if let Some(o) = objective.filter(|_| !l.spectator) {
+                let (left, right) = (x + name_w + 1.0, x + name_w + 1.0 + room);
+                if right - left > 5.0 {
+                    match &scores[i] {
+                        Some((score, _)) if o.hearts => self.list_hearts(c, **uuid, *score, left, right, y),
+                        Some((_, text)) if !text.is_empty() => c.text(text, right - c.width(text), y, WHITE),
+                        _ => {}
+                    }
+                }
+            }
             let ping = match l.latency {
                 i32::MIN..0 => "unknown".to_string(),
                 n => (5 - [150, 300, 600, 1000].iter().filter(|v| n >= **v).count()).to_string(),
             };
-            c.sprite(&format!("icon/ping_{ping}"), x + wide - 11.0, y);
+            c.sprite(&format!("icon/ping_{ping}"), x - face + wide - 11.0, y);
         }
-        y += rows as f32 * 9.0 + 1.0;
-        block(c, &foot, &mut y);
+        if shown(&foot) {
+            y += rows as f32 * 9.0 + 1.0;
+            block(c, &foot, &mut y);
+        }
+    }
+
+    /// PlayerTabOverlay.extractTablistHearts: hearts, or a number where they don't fit.
+    fn list_hearts(&self, c: &mut Canvas, uuid: u128, score: i32, left: f32, right: f32, y: f32) {
+        let (shown, blinking) = self.healths.get(&uuid).map_or((score, false), |h| (h.shown, h.blink_until > self.tick && (h.blink_until - self.tick) % 6 >= 3));
+        let full = -(-score.max(shown)).div_euclid(2);
+        let most = score.max(shown).max(20) / 2;
+        if full <= 0 {
+            return;
+        }
+        let step = ((right - left - 4.0) / most as f32).min(9.0).floor();
+        if step <= 3.0 {
+            let k = (score as f32 / 20.0).clamp(0.0, 1.0);
+            let color = [((1.0 - k) * 255.0) as u8, (k * 255.0) as u8, 0, 255];
+            // Float.toString, as "multiplayer.player.list.hp" has it.
+            let half = format!("{:?}", score as f32 / 2.0);
+            let long = format!("{half}hp");
+            let text = if right - c.width(&long) >= left { long } else { half };
+            c.text(&text, ((right + left - c.width(&text)) / 2.0).floor(), y, color);
+            return;
+        }
+        let container = if blinking { "hud/heart/container_blinking" } else { "hud/heart/container" };
+        for i in full..most {
+            c.sprite(container, left + i as f32 * step, y);
+        }
+        for i in 0..full {
+            let x = left + i as f32 * step;
+            c.sprite(container, x, y);
+            if blinking {
+                if i * 2 + 1 < shown {
+                    c.sprite("hud/heart/full_blinking", x, y);
+                }
+                if i * 2 + 1 == shown {
+                    c.sprite("hud/heart/half_blinking", x, y);
+                }
+            }
+            if i * 2 + 1 < score {
+                c.sprite(if i >= 10 { "hud/heart/absorbing_full_blinking" } else { "hud/heart/full" }, x, y);
+            }
+            if i * 2 + 1 == score {
+                c.sprite(if i >= 10 { "hud/heart/absorbing_half_blinking" } else { "hud/heart/half" }, x, y);
+            }
+        }
     }
 
     /// The bars over the hotbar (Gui.renderPlayerHealth), in survival and adventure.
@@ -755,7 +959,7 @@ impl Overlay {
             return;
         }
         if seeks && !(gains && self.tick < self.gained) {
-            locator::draw(c, &self.dots);
+            locator::draw(c, &self.dots.borrow());
         } else if gains {
             c.sprite("hud/experience_bar_background", x, by);
             c.part("hud/experience_bar_progress", 0.0, 0.0, (self.experience.0 * 183.0).floor().min(182.0), 5.0, x, by);
@@ -798,6 +1002,9 @@ impl Overlay {
                 c.item(ui::Stack { look: busy[1].unwrap_or(s.look), ..s }, x - 26.0, y + 3.0);
             }
         }
+        if mode == 3 {
+            self.spectate.draw(c, names.words, &self.skins);
+        }
         if matches!(mode, 0 | 2) {
             self.draw_bars(c);
         }
@@ -811,7 +1018,7 @@ impl Overlay {
             let dark = if t > 100.0 { 1.0 - (t - 100.0) / 10.0 } else { t / 100.0 };
             c.rect(0.0, 0.0, WIDTH, HEIGHT, [16, 16, 32, (220.0 * dark) as u8]);
         }
-        if let Some(s) = screens.slot(HOTBAR + slot) {
+        if let Some(s) = screens.slot(HOTBAR + slot).filter(|_| mode != 3) {
             let alpha = ((2.0 - switched.elapsed().as_secs_f32()).clamp(0.0, 0.5) * 510.0) as u8;
             if alpha > 8 {
                 let y = HEIGHT - 59.0 + if mode == 1 { 14.0 } else { 0.0 };
@@ -893,4 +1100,18 @@ pub fn attribute(a: &play::AttributeSnapshot, without: &[&str]) -> f64 {
     let base = a.base + of(0).sum::<f64>();
     let more = base + of(1).map(|m| base * m).sum::<f64>();
     of(2).fold(more, |v, m| v * (1.0 + m))
+}
+
+/// A score as its number format shows it (ReadOnlyScoreInfo.formatValue), else in `default`'s colour.
+fn score_text(score: i32, format: Option<&NumberFormat>, default: &str) -> String {
+    match format {
+        Some(NumberFormat::Blank) => String::new(),
+        Some(NumberFormat::Fixed(t)) => rich(t, &Words::new()),
+        Some(NumberFormat::Styled(Tag::Compound(style))) => {
+            let mut c = style.clone();
+            c.insert("text".into(), Tag::String(score.to_string().as_str().into()));
+            rich(&Tag::Compound(c), &Words::new())
+        }
+        _ => format!("{default}{score}"),
+    }
 }

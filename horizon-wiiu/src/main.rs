@@ -49,6 +49,7 @@ mod queue;
 mod screen;
 mod secure;
 mod skins;
+mod spectate;
 mod stats;
 mod sky;
 mod sound;
@@ -639,7 +640,8 @@ fn main() {
                 net::FromNet::Commands(tree) => game.suggest.tree = Some(tree),
                 net::FromNet::Suggestions(body) => game.suggest.answer(&body),
                 net::FromNet::ChatTypes(types) => game.overlay.chat_types = types,
-                net::FromNet::Joined { outbox, talk, me, entity_id, game_mode, hardcore, asks } => {
+                net::FromNet::Joined { outbox, talk, me, entity_id, game_mode, hardcore, asks, online } => {
+                    (game.overlay.online, game.overlay.me) = (online, me.0.clone());
                     (playing, menu_open) = (true, false);
                     (game.advancements.open, game.stats.open) = (false, false);
                     sheets.close();
@@ -946,6 +948,7 @@ fn main() {
         }
         let idle = busy_with || game.screens.is_open();
         list_held = now_controls.list && !idle || (list_held && now_controls.list);
+        game.overlay.list_open = list_held;
         if now_controls.perspective && !idle {
             game.perspective = (game.perspective + 1) % 3;
         }
@@ -1014,6 +1017,9 @@ fn main() {
             game.look(&controls, dt);
             if let Some((eye, yaw, pitch)) = game.camera(f64::from(t), &world.read().unwrap(), &blocks) {
                 camera = Camera { eye, yaw, pitch };
+            }
+            if let Some((eye, yaw, pitch)) = game.watching.and_then(|id| entities.lock().ok()?.view(id, t)) {
+                camera = Camera { eye: eye.map(|v| v as f32), yaw: yaw.to_radians() + core::f32::consts::PI, pitch: -pitch.to_radians() };
             }
         }
         *eye.lock().unwrap() = camera.eye;
@@ -1133,11 +1139,12 @@ fn main() {
                 podium,
                 rod: std::array::from_fn(|i| camera.eye[i] + forward[i] * 0.8 + right[i] * 0.45 - up[i] * 0.2),
                 paper: &paper,
+                board: &game.overlay,
             };
             fixtures.prepare(&seen, &scene, &mut draw);
             let names = on_pad || !game.screens.is_open() && !menu_open;
             parts.done("fixtures");
-            entity_renderer.prepare(&entities, if game.outside() || game.free_camera { i32::MIN } else { game.entity_id }, names, &scene, &mut draw);
+            entity_renderer.prepare(&entities, if game.outside() || game.free_camera { i32::MIN } else { game.watching.unwrap_or(game.entity_id) }, names, &scene, &mut draw);
             parts.done("entities");
             game.draw_cracks(&w, &models, &mut draw);
             weather.draw(camera.eye, rain[0], age as f32 + t, &sky.air, &w, &images, &mut draw);
@@ -1220,7 +1227,7 @@ fn main() {
                     Some([x, y + f64::from(entity_types[e.kind as usize].height) * 0.9, z])
                 };
                 let view = locator::View { eye: camera.eye, feet: p.pos, pitch, yaw, fov, view_proj: &view_proj, me: my_uuid, somebody: &somebody };
-                game.overlay.dots = game.overlay.waypoints.dots(&view);
+                *game.overlay.dots.borrow_mut() = game.overlay.waypoints.dots(&view);
             }
             game.draw(&mut canvas, on_pad.then_some(&mut pad_canvas), t, list_held, covered);
             if !covered && (on_pad || game.screens.is_open()) {

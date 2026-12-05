@@ -117,6 +117,10 @@ pub struct Game {
     /// Ticks since A was last pressed, for the double tap that toggles flying.
     since_jump_press: u32,
     pub free_camera: bool,
+    /// The entity a spectator looks out of (ClientboundSetCameraPacket), if not the player.
+    pub watching: Option<i32>,
+    /// A spectator's crosshair: on what has a screen (Gui.canRenderCrosshairForSpectator).
+    peeks: bool,
     /// What a message can go on with.
     pub suggest: crate::suggest::Suggest,
     /// Whether it rains on the player.
@@ -254,6 +258,8 @@ impl Game {
             settings,
             since_jump_press: 100,
             free_camera: false,
+            watching: None,
+            peeks: false,
             suggest: Default::default(),
             rained_on: false,
             loaded_sent: false,
@@ -352,7 +358,7 @@ impl Game {
         self.target = None;
         self.cracks.clear();
         self.fallen = 0.0;
-        (self.riding, self.vehicle) = (None, None);
+        (self.riding, self.vehicle, self.watching) = (None, None, None);
         self.speeds.clear();
         self.cooldowns.clear();
         self.emitters.clear();
@@ -433,7 +439,16 @@ impl Game {
         self.go_on(entities, world, models, particles);
         particles.tick(world, blocks);
         self.overlay.jump = self.vehicle.as_ref().filter(|v| v.jumps()).map(|v| (v.charge, v.cooldown > 0));
-        if c.prev_slot || c.next_slot {
+        self.overlay.spectate.tick(self.game_mode == SPECTATOR);
+        if self.game_mode == SPECTATOR && (c.prev_slot || c.next_slot) {
+            let way = if c.next_slot { 1 } else { -1 };
+            if self.overlay.spectate.active() {
+                self.overlay.spectate.scroll(way);
+            } else {
+                // MouseHandler.onScroll: without the menu, the wheel sets how fast a spectator flies.
+                self.body.fly_speed = (self.body.fly_speed - way as f32 * 0.005).clamp(0.0, 0.2);
+            }
+        } else if c.prev_slot || c.next_slot {
             self.pick_slot((self.slot + if c.next_slot { 1 } else { 8 }) % 9);
         }
         // Dead, even if nobody says of what (one may have left dead): the screen that says so, and
@@ -546,6 +561,7 @@ impl Game {
             self.fishing = around.bobber_of(self.entity_id);
             player.pushed = around.rocket_on(self.entity_id);
             self.overlay.mount = self.riding.and_then(|id| around.map.get(&id)?.health());
+            self.overlay.skins = around.names.iter().map(|(u, n)| (*u, n.1)).collect();
             let time = around.time;
             // Only who sits in front steers.
             let front = around.map.get(&self.entity_id).and_then(|e| e.seat()).is_none_or(|s| s.n == 0);
@@ -556,7 +572,7 @@ impl Game {
                 let (at, yaw) = e.stands();
                 let kind = if front { e.steers_as(ty, [holds("carrot_on_a_stick"), holds("warped_fungus_on_a_stick")]) } else { None };
                 let [speed, flying, jump] = self.speeds.get(&id).copied().unwrap_or(MOUNT);
-                Some((id, at, yaw, kind, vehicle::Beast { speed, flying, jump, ..e.beast(time) }, ty))
+                Some((id, at, yaw, kind, vehicle::Beast { speed, flying, jump, ..e.beast(time, kind.is_some() && input.forward > 0.0) }, ty))
             });
             if let Some((id, at, yaw, kind, beast, ty)) = seat {
                 if self.vehicle.as_ref().map(|v| (v.id, v.kind)) != kind.map(|k| (id, k)) {
@@ -602,6 +618,8 @@ impl Game {
                 (player.sneaking, player.on_ground) = (false, false);
                 player.sprinting = input.sprint && input.forward > 0.8 && self.vehicle.as_ref().is_some_and(|v| v.sprints());
             }
+            // LocalPlayer.isControlledCamera: looking out of another, it stays put.
+            None if self.watching.is_some() => player.vel = [0.0; 3],
             None => {
                 let was = player.bounds();
                 player.tick(input, world, blocks, models);
@@ -672,7 +690,9 @@ impl Game {
         let move_flags = u8::from(on_ground) | u8::from(hc) << 1;
         let [x, y, z] = pos;
         let (yaw, pitch) = rot;
-        if sat {
+        if self.watching.is_some() {
+            // LocalPlayer.sendPosition: only from its own eyes.
+        } else if sat {
             // LocalPlayer.tick: which way it looks, and where it steers what it sits on.
             self.send(play::Serverbound::MovePlayerRot(play::MovePlayerRot { yaw, pitch, flags: move_flags }));
             if let Some(v) = &mut self.vehicle {
@@ -707,15 +727,29 @@ impl Game {
         // Aim: what the crosshair is on (block_interaction_range: 4.5, 5 in creative).
         let reach = self.reach[0];
         let eye = [eye[0], eye[1], eye[2]];
-        self.target = if mode == SPECTATOR || self.free_camera { None } else { player::ray(eye, self.look_vector(), reach, world, blocks) };
-        (self.entity_target, self.entity_at) = if mode == SPECTATOR || self.free_camera { None } else { self.aimed_entity(eye, entities, types) }.unzip();
+        let blind = self.free_camera || self.watching.is_some();
+        self.target = if blind { None } else { player::ray(eye, self.look_vector(), reach, world, blocks) };
+        (self.entity_target, self.entity_at) = if blind { None } else { self.aimed_entity(eye, entities, types) }.unzip();
         // The entity is in front: no block is aimed at.
         if self.entity_target.is_some() {
             self.target = None;
         }
+        self.peeks = match (self.entity_target, self.target) {
+            (Some(id), _) => entities.lock().is_ok_and(|a| a.map.get(&id).and_then(|e| types.get(e.kind as usize)).is_some_and(|t| {
+                let n = t.name.trim_start_matches("minecraft:");
+                n.ends_with("_chest_boat") || n.ends_with("_chest_raft") || matches!(n, "chest_minecart" | "hopper_minecart")
+            })),
+            (None, Some(hit)) => world.state(hit.pos[0], hit.pos[1], hit.pos[2]).is_some_and(|s| blocks.get(s).menu),
+            _ => false,
+        };
         let free = walking && !busy && mode != SPECTATOR && self.using.is_none();
         let spear = self.held(0).spear;
-        if let Some(k) = spear {
+        if mode == SPECTATOR {
+            // Minecraft.startAttack: a spectator goes into what it clicks.
+            if walking && c.attack_pressed {
+                self.send(play::Serverbound::SpectatorAction(play::SpectatorAction { target: self.entity_target }));
+            }
+        } else if let Some(k) = spear {
             // MultiPlayerGameMode.piercingAttack: it goes through all in front, once it is ready.
             if free && c.attack_pressed && self.hand.ready(speed, 0.0) >= 1.0 {
                 self.hand_action(action::STAB);
@@ -760,7 +794,13 @@ impl Game {
             self.hand_action(action::SWAP_HANDS);
             self.screens.swap_hands(self.slot as usize);
         }
-        if c.pick_pressed
+        if c.pick_pressed && walking && mode == SPECTATOR {
+            // Its own key, on the same button as picking: the spectator's menu.
+            let o = &mut self.overlay;
+            if let crate::spectate::Chosen::Teleport(uuid) = o.spectate.press(&o.players, &o.teams) {
+                self.send(play::Serverbound::TeleportToEntity(play::TeleportToEntity { uuid }));
+            }
+        } else if c.pick_pressed
             && walking
             && let Some(id) = self.entity_target
         {
@@ -1120,6 +1160,7 @@ impl Game {
             k if k.ends_with("_spear") => Using::Lance(t),
             "trident" => Using::Spear(t),
             "crossbow" => Using::Crossbow(t * 25.0 / self.loading(hand)),
+            k if k == "bundle" || k.ends_with("_bundle") => idle,
             _ => Using::Other,
         }
     }
@@ -1299,6 +1340,17 @@ impl Game {
             return;
         }
         self.use_delay = 4;
+        if self.game_mode == SPECTATOR {
+            // MultiPlayerGameMode.interact and performUseItemOn: the server opens what has a screen.
+            if let Some((id, at)) = self.entity_target.zip(self.entity_at) {
+                self.send(play::Serverbound::Interact(play::Interact { id, hand: 0, location: at, secondary: sneaking }));
+            } else if let Some(hit) = self.target {
+                self.sequence += 1;
+                let sequence = self.sequence;
+                self.send(play::Serverbound::UseItemOn(play::UseItemOn { hand: 0, pos: hit.pos, face: i32::from(hit.face), cursor: hit.cursor, inside: false, world_border: false, sequence }));
+            }
+            return;
+        }
         // The right hand's, unless only the left's can be used.
         let hand = i32::from(!self.in_hand(0).is_some_and(usable) && self.in_hand(1).is_some_and(usable));
         if let Some((id, at)) = self.entity_target.zip(self.entity_at) {
@@ -1365,7 +1417,13 @@ impl Game {
             // A little longer than the server takes, so it has finished.
             self.use_ticks = 0;
             self.using_hand = hand;
-            self.using = Some(if item.ticks > 0 { u32::from(item.ticks) + 4 } else { u32::MAX });
+            // BundleItem.getUseDuration: two hundred ticks to empty it.
+            let bundle = item.key == "bundle" || item.key.ends_with("_bundle");
+            self.using = Some(if item.ticks > 0 { u32::from(item.ticks) + 4 } else if bundle { 204 } else { u32::MAX });
+            if bundle {
+                // BundleItem.use answers SUCCESS: the arm swings.
+                self.swing(hand);
+            }
             if item.key == "spyglass" {
                 self.cue_named("item.spyglass.use", None, 1.0, 1.0);
             }
@@ -1437,6 +1495,7 @@ impl Game {
                     player.vel = p.velocity;
                 }
             }
+            P::SetCamera(p) => self.watching = (p.camera_id != self.entity_id).then_some(p.camera_id),
             P::PlayerRotation(p) => {
                 let (yaw, pitch) = (p.yaw.to_radians(), -p.pitch.to_radians());
                 self.yaw = if p.relative_yaw { self.yaw + yaw } else { yaw + core::f32::consts::PI };
@@ -1734,7 +1793,12 @@ impl Game {
             } else if let Some((x, y)) = c.touch {
                 // The hotbar as it is drawn: a touch picks the slot.
                 let at = ((x - WIDTH / 2.0 + 90.0) / 20.0).floor();
-                if y > HEIGHT - 24.0 && (0.0..9.0).contains(&at) && self.game_mode != SPECTATOR {
+                if y > HEIGHT - 24.0 && (0.0..9.0).contains(&at) && self.game_mode == SPECTATOR {
+                    let o = &mut self.overlay;
+                    if let crate::spectate::Chosen::Teleport(uuid) = o.spectate.hotbar(at as i32, &o.players, &o.teams) {
+                        self.send(play::Serverbound::TeleportToEntity(play::TeleportToEntity { uuid }));
+                    }
+                } else if y > HEIGHT - 24.0 && (0.0..9.0).contains(&at) {
                     self.pick_slot(at as i32);
                 }
             }
@@ -1860,7 +1924,7 @@ impl Game {
         let open = self.screens.is_open();
         let over = open && pad.is_none();
         let speed = self.held_item().map_or(4.0, |i| i.attack_speed);
-        let crosshair = !self.free_camera && !over && !covered && self.game_mode != SPECTATOR && self.perspective == 0;
+        let crosshair = !self.free_camera && !over && !covered && (self.game_mode != SPECTATOR || self.peeks) && self.perspective == 0;
         let ready = if self.settings.attack_indicator { self.hand.ready(speed, t) } else { 1.0 };
         // A drawn bow and the like look it in the hotbar too.
         let busy = [0, 1].map(|hand| self.shown(hand).filter(|id| self.uses.get(crate::look::item(*id) as usize).is_some_and(|u| ["bow_", "crossbow_", "fishing_rod_"].iter().any(|k| u.key.starts_with(k)))));

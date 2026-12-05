@@ -86,6 +86,12 @@ const COLORS: [u32; 16] = [
     0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xFFAA00, 0xAAAAAA, 0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
 ];
 
+/// A chat colour's red, green and blue (ChatFormatting, 0 black to 15 white).
+pub fn color_code(n: usize) -> [u8; 3] {
+    let c = COLORS[n & 15];
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+}
+
 /// Letters with their styles. Codes are Java's (`§a`, `§l`), and `§#rrggbb` for any colour.
 pub struct Letters<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
@@ -211,6 +217,13 @@ impl<'a> Canvas<'a> {
     /// A piece of the image (`u`, `v`, `w`, `h` in its pixels) at `x`, `y`, sized `dw` × `dh`.
     fn piece(&mut self, at: [f32; 4], x: f32, y: f32, dw: f32, dh: f32, color: Color) {
         self.four(at, [[x, y], [x + dw, y], [x + dw, y + dh], [x, y + dh]], [color; 4]);
+    }
+
+    /// A player's face with the hat over it (PlayerFaceExtractor), `size` square; nothing until it is made.
+    pub fn face(&mut self, skin: u16, x: f32, y: f32, size: f32, color: Color) {
+        if let Some([u, v, wide]) = pictures::face(skin) {
+            self.piece([u, v, wide, wide], x, y, size, size, color);
+        }
     }
 
     pub fn sprite(&mut self, name: &str, x: f32, y: f32) {

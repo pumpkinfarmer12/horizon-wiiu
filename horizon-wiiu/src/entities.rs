@@ -445,7 +445,10 @@ impl Entity {
     }
 
     /// What steering it needs to know, besides its attributes.
-    pub fn beast(&mut self, time: i64) -> Beast {
+    pub fn beast(&mut self, time: i64, forward: bool) -> Beast {
+        if let Some(m) = self.mob.as_mut().filter(|m| forward && matches!(m.species(), Species::Camel | Species::CamelHusk)) {
+            horizon_mobs::camel::stand_up(m, time);
+        }
         let refuses = self.mob.as_ref().is_some_and(|m| matches!(m.species(), Species::Camel | Species::CamelHusk) && horizon_mobs::camel::refuses(m, time));
         Beast { refuses, cold: self.shivers, boost: self.boost.take(), ..Beast::default() }
     }
@@ -674,6 +677,19 @@ pub struct Around {
 }
 
 impl Around {
+    /// Where a spectator looking out of this entity sees from, and its yaw and pitch (Camera.setup).
+    pub fn view(&self, id: i32, partial: f32) -> Option<([f64; 3], f32, f32)> {
+        let e = self.map.get(&id)?;
+        let ty = self.types.get(e.kind as usize)?;
+        let mut at = e.at();
+        at[1] += e.eye(ty);
+        let [yaw, pitch] = match &e.mob {
+            Some(m) => [m.previous_yaw + horizon_mobs::wrap(m.yaw - m.previous_yaw) * partial, m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * partial],
+            None => e.way(partial),
+        };
+        Some((at, yaw, pitch))
+    }
+
     /// The world is gone; what is known stays.
     pub fn clear(&mut self) {
         self.map.clear();
@@ -1149,6 +1165,8 @@ pub struct Scene<'a> {
     /// The top of the End's fountain.
     pub podium: Option<i32>,
     pub paper: &'a crate::maps::Paper<'a>,
+    /// Teams and scores, for players' names.
+    pub board: &'a crate::overlay::Overlay,
 }
 
 impl Scene<'_> {
@@ -1193,7 +1211,7 @@ impl EntityRenderer {
         let t = Things { items: scene.items, models: scene.models, moving: scene.moving, eye };
         // Shadows go together at the end, as names do: each way of drawing costs a change.
         let mut shadows: Vec<([f32; 3], f32, f32)> = Vec::new();
-        let mut tags: Vec<([f32; 3], &str, bool)> = Vec::new();
+        let mut tags: Vec<([f32; 3], String, bool)> = Vec::new();
         for (id, e) in &around.map {
             let Some(ty) = types.get(e.kind as usize) else { continue };
             let at = where_is(e, ty, &around, scene.partial);
@@ -1225,10 +1243,23 @@ impl EntityRenderer {
             if !(reach == FAR || scene.sees(p, tall)) || !frustum.contains_box([p[0] - wide, p[1] - 0.5, p[2] - wide], [p[0] + wide, p[1] + tall + 1.0, p[2] + wide]) {
                 continue;
             }
-            // Players' names show, others' that should, or that are looked at.
-            let name = if ty.category == 3 { around.names.get(&e.uuid).map(|n| n.0.as_str()).filter(|_| !e.invisible) } else { e.name.as_deref().filter(|_| e.name_shows || scene.aimed == Some(*id)) };
+            // Players' names show as their teams allow, with a score under them close by; others'
+            // that should, or that are looked at.
+            let (name, score) = if ty.category == 3 {
+                around.names.get(&e.uuid).and_then(|n| scene.board.tag(&n.0, e.invisible, far < 100.0)).unzip()
+            } else {
+                (e.name.clone().filter(|_| e.name_shows || scene.aimed == Some(*id)), None)
+            };
             if let Some(name) = name.filter(|_| names && *id != scene.me && far < if e.sneaking { 1024.0 } else { 4096.0 }) {
-                tags.push(([p[0], p[1] + h + 0.5 - if e.sneaking { 0.3 } else { 0.0 }, p[2]], name, e.sneaking));
+                let at = [p[0], p[1] + h + 0.5 - if e.sneaking { 0.3 } else { 0.0 }, p[2]];
+                // AvatarRenderer.submitNameTag: the score in the name's place, the name above it.
+                let up = if let Some(score) = score.flatten() {
+                    tags.push((at, score, e.sneaking));
+                    9.0 * 1.15 * 0.025
+                } else {
+                    0.0
+                };
+                tags.push(([at[0], at[1] + up, at[2]], name, e.sneaking));
             }
             let mut lamp = scene.light([p[0], p[1] + h * 0.85, p[2]]);
             if e.burning {
@@ -1299,7 +1330,7 @@ impl EntityRenderer {
         let from = |p: &[f32; 3]| (0..3).map(|i| (p[i] - eye[i]).powi(2)).sum::<f32>();
         tags.sort_by(|a, b| from(&b.0).total_cmp(&from(&a.0)));
         for (p, name, sneaking) in tags {
-            name_tag(p, name, sneaking, scene, draw);
+            name_tag(p, &name, sneaking, scene, draw);
         }
     }
 

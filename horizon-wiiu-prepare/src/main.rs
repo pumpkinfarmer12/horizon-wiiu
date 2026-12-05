@@ -515,6 +515,7 @@ fn main() {
     let lists = tool_lists(&components);
     let mut in_lists = vec![0u32; count];
     let mut answers = vec![false; count];
+    let mut menus = vec![false; count];
     let mut climbable = vec![false; count];
     let mut odd = vec![0u8; count];
     let ladders = Value::from("#minecraft:climbable");
@@ -560,6 +561,7 @@ fn main() {
             }
             in_lists[id as usize] = mask;
             answers[id as usize] = answers_use(strip(name));
+            menus[id as usize] = opens_menu(strip(name));
             climbable[id as usize] = in_list(&tags, &ladders, name, 0);
         }
     }
@@ -595,7 +597,7 @@ fn main() {
         let flag = |k: &str| f.get(k).and_then(Value::as_bool).unwrap_or(false);
         pack.push(num("emission") as u8);
         pack.push(num("dampening") as u8);
-        pack.push(u8::from(flag("requires_tool")) | u8::from(flag("replaceable")) << 1 | u8::from(flag("liquid")) << 2 | u8::from(answers[id]) << 3 | u8::from(climbable[id]) << 4);
+        pack.push(u8::from(flag("requires_tool")) | u8::from(flag("replaceable")) << 1 | u8::from(flag("liquid")) << 2 | u8::from(answers[id]) << 3 | u8::from(climbable[id]) << 4 | u8::from(menus[id]) << 5);
         pack.extend_from_slice(&(num("hardness") as f32).to_be_bytes());
         pack.extend_from_slice(&(f.get("friction").and_then(Value::as_f64).unwrap_or(0.6) as f32).to_be_bytes());
         pack.extend_from_slice(&in_lists[id].to_be_bytes());
@@ -745,7 +747,7 @@ fn main() {
         // let go).
         let c = &components[name.as_str()];
         let eaten = c["minecraft:consumable"].as_object().map(|e| e.get("consume_seconds").and_then(Value::as_f64).unwrap_or(1.6));
-        let held = eaten.is_some() || !c["minecraft:blocks_attacks"].is_null() || !c["minecraft:kinetic_weapon"].is_null() || ["bow", "crossbow", "trident", "spyglass", "brush", "goat_horn"].contains(&short);
+        let held = eaten.is_some() || !c["minecraft:blocks_attacks"].is_null() || !c["minecraft:kinetic_weapon"].is_null() || ["bow", "crossbow", "trident", "spyglass", "brush", "goat_horn", "bundle"].contains(&short) || short.ends_with("_bundle");
         pack.push(u8::from(blocks.contains_key(name.as_str())) | u8::from(held) << 1 | u8::from(!c["minecraft:food"].is_null() && c["minecraft:food"]["can_always_eat"] != Value::Bool(true)) << 2);
         pack.extend_from_slice(&((eaten.unwrap_or(0.0) * 20.0) as u16).to_be_bytes());
         pack.push(rules.len() as u8);
@@ -983,6 +985,16 @@ fn answers_use(name: &str) -> bool {
         "soul_campfire", "respawn_anchor", "decorated_pot", "chiseled_bookshelf", "composter", "sweet_berry_bush", "cave_vines", "cave_vines_plant",
     ];
     !matches!(name, "iron_door" | "iron_trapdoor") && (is.contains(&name) || ends.iter().any(|e| name.ends_with(e)))
+}
+
+/// `BlockState.getMenuProvider` isn't null: a spectator sees a crosshair on it.
+fn opens_menu(name: &str) -> bool {
+    let is = [
+        "barrel", "smoker", "brewing_stand", "hopper", "dispenser", "dropper", "crafter", "beacon", "lectern", "enchanting_table", "crafting_table",
+        "cartography_table", "grindstone", "loom", "smithing_table", "stonecutter",
+    ];
+    let ends = ["chest", "shulker_box", "furnace", "anvil"];
+    name != "ender_chest" && (is.contains(&name) || ends.iter().any(|e| name.ends_with(e)))
 }
 
 /// Positions in 1/128 block from one block below the corner (models reach out by up to one), UVs in

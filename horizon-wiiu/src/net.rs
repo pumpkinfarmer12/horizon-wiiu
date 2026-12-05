@@ -138,7 +138,7 @@ pub enum FromNet {
     ChatTypes(Vec<(String, Option<Tag>)>),
     /// In play: where to send, who the player is to this server, their entity id and game mode.
     /// `hardcore`: one life; `asks`: whether one is asked before living again.
-    Joined { outbox: Outbox, talk: Sender<Word>, me: (String, u128), entity_id: i32, game_mode: i32, hardcore: bool, asks: bool },
+    Joined { outbox: Outbox, talk: Sender<Word>, me: (String, u128), entity_id: i32, game_mode: i32, hardcore: bool, asks: bool, online: bool },
     /// The server moved the player (feet), with yaw and pitch in degrees, and set its velocity
     /// (`delta`); `relatives` says which of them add to the player's own. The game accepts it
     /// (`id`) from its tick, as vanilla's client does: answered at once, the acceptance reaches the
@@ -628,6 +628,7 @@ fn play(c: &mut Split, who: &(String, u128), known: &Known, entities: &Entities,
                             game_mode: p.spawn.game_type,
                             hardcore: p.hardcore,
                             asks: p.show_death_screen,
+                            online: p.online_mode,
                         });
                         let _ = status.send(FromNet::Radius(p.chunk_radius));
                         Some(p.spawn)
