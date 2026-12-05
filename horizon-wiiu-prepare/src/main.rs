@@ -1135,6 +1135,40 @@ fn language(assets: &Path) -> Value {
             all.insert(to.into(), v);
         }
     }
+    // The end poem and the credits (WinScreen), whose lines start with C when centred and L when not.
+    let text = |n: &str| std::fs::read_to_string(assets.join("texts").join(n)).unwrap_or_default();
+    all.insert("horizon.end_poem".into(), text("end.txt").into());
+    all.insert("horizon.postcredits".into(), text("postcredits.txt").into());
+    let mut lines = Vec::new();
+    for section in read_json(&assets.join("texts/credits.json")).and_then(|c| c.as_array().cloned()).unwrap_or_default() {
+        let bar = "C§f============".to_string();
+        lines.extend([bar.clone(), format!("C§e{}", section["section"].as_str().unwrap_or("")), bar, String::new(), String::new()]);
+        for d in section["disciplines"].as_array().into_iter().flatten() {
+            let name = d["discipline"].as_str().unwrap_or("");
+            if !name.is_empty() {
+                lines.extend([format!("C§e{name}"), String::new(), String::new()]);
+            }
+            for t in d["titles"].as_array().into_iter().flatten() {
+                lines.push(format!("L§7{}", t["title"].as_str().unwrap_or("")));
+                lines.extend(t["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|n| format!("L§f           {n}")));
+                lines.extend([String::new(), String::new()]);
+            }
+        }
+    }
+    // A word holds at most 65535 bytes.
+    let mut part = String::new();
+    let mut parts = 0;
+    for line in lines {
+        if part.len() + line.len() > 60000 {
+            all.insert(format!("horizon.credits.{parts}"), std::mem::take(&mut part).into());
+            parts += 1;
+        }
+        part.push_str(&line);
+        part.push('\n');
+    }
+    if !part.is_empty() {
+        all.insert(format!("horizon.credits.{parts}"), part.into());
+    }
     words
 }
 

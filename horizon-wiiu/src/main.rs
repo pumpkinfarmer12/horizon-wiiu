@@ -19,6 +19,7 @@ mod border;
 mod clicks;
 mod controls;
 mod cookbook;
+mod credits;
 mod dialog;
 mod draw;
 mod entities;
@@ -794,6 +795,12 @@ fn main() {
                     typing = None;
                 }
             }
+        } else if let Some(credits) = &mut game.credits {
+            credits.input(&now_controls);
+            if credits.done {
+                game.credits = None;
+                game.respawn();
+            }
         } else if sheets.is_open() {
             let wish = sheets.input(&now_controls, dt);
             if wish.is_some() {
@@ -1054,6 +1061,7 @@ fn main() {
         let of = |b: &pack::Biome| if b.music.is_empty() { "music.game".to_string() } else { b.music.clone() };
         sound.tune(match () {
             _ if !playing => sound::Tune::menu(),
+            _ if game.credits.is_some() => sound::Tune { now: true, ..sound::Tune::game(credits::Credits::MUSIC) },
             _ if skybox == Skybox::End => sound::Tune { now: true, ..sound::Tune::game(if game.overlay.fights_dragon() { "music.dragon" } else { "music.end" }) },
             _ if eye_in == EyeIn::Water && biome.as_ref().is_some_and(|b| b.name.contains("ocean") || b.name.contains("river")) => sound::Tune::game("music.under_water"),
             _ if game.game_mode == 1 && skybox == Skybox::Overworld => sound::Tune::game("music.creative"),
@@ -1109,7 +1117,7 @@ fn main() {
         // The GamePad's own, where it shows the inventory and nothing else.
         let mut pad_canvas = ui::Canvas::new(&interface, &uses, begun.elapsed().as_secs_f32());
         let on_pad = playing && game.pad_inventory() && game.player.is_some();
-        let covered = menu_open || sheets.is_open() || game.book.is_some() || on_pad && typing.is_some();
+        let covered = menu_open || sheets.is_open() || game.book.is_some() || game.credits.is_some() || on_pad && typing.is_some();
         draw.begin(age as f32 + t);
         let mut figures = false;
         if playing {
@@ -1238,6 +1246,10 @@ fn main() {
                 figures = !list.is_empty();
                 entity_renderer.figures(&list, (&entity_types[player_type], my_looks, my_uuid), &worn, game.screens.tome(), &entities, &scene, &mut draw);
             }
+            if let Some(credits) = &game.credits {
+                credits.backdrop(&mut draw, &images, &interface, age as f32 + t);
+                figures = true;
+            }
         } else {
             panorama(&mut draw, &images, begun.elapsed().as_secs_f32());
         }
@@ -1250,6 +1262,10 @@ fn main() {
         }
         game.maps.borrow_mut().upload(&images);
         draw.finish();
+        if playing && let Some(credits) = &mut game.credits {
+            canvas.before();
+            credits.draw(&mut canvas, &words, &game.me.0, &edges, dt);
+        }
         // Menus and the keyboard are on both: the GamePad is where they are touched.
         for c in [&mut canvas, &mut pad_canvas].into_iter().take(if on_pad { 2 } else { 1 }) {
             if let Some(b) = game.book.as_mut().filter(|_| playing && !menu_open) {
@@ -1329,7 +1345,7 @@ fn main() {
                 draw.render(Phase::Sky, &Mat4::perspective(85f32.to_radians(), aspect, 0.05, 10.0), &sky.air, &images, &textures);
             }
             ui.render(&images.atlas, 0, false);
-            if figures && !on_pad {
+            if figures && (!on_pad || game.credits.is_some()) {
                 screen.clear_depth();
                 draw.render(Phase::Figure, &Mat4::flat(ui::WIDTH, ui::HEIGHT, 400.0), &sky.air, &images, &textures);
             }

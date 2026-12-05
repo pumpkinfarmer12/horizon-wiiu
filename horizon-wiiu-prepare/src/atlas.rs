@@ -324,6 +324,7 @@ pub fn images(assets: &Path, pack: &mut Vec<u8>) -> Vec<Vec<u8>> {
         ("rain", "environment/rain"),
         ("snow", "environment/snow"),
         ("end_sky", "environment/end_sky"),
+        ("end_portal", "entity/end_portal/end_portal"),
         ("menu", "gui/menu_background"),
         ("menu_world", "gui/inworld_menu_background"),
         ("list", "gui/menu_list_background"),

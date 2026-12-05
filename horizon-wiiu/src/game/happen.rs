@@ -467,8 +467,12 @@ impl Game {
                 let text = self.words.get("block.minecraft.spawn.not_valid").cloned().unwrap_or_default();
                 self.overlay.say(text);
             }
-            // Out of the End: after Java's credits; the server waits to be asked.
-            4 => self.respawn(),
+            // Out of the End the first time (ServerPlayer.showEndCredits): the poem and the credits; the
+            // server waits to be asked to respawn.
+            4 => {
+                self.book = None;
+                self.credits = Some(crate::credits::Credits::new(true));
+            }
             6 => self.cue_named("entity.arrow.hit_player", None, 0.18, 0.45),
             9 => self.cue_named("entity.puffer_fish.sting", None, 1.0, 1.0),
             10 if value as i32 == 1 => self.cue_named("entity.elder_guardian.curse", None, 1.0, 1.0),

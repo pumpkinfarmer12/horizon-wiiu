@@ -150,6 +150,8 @@ pub struct Game {
     pub maps: Rc<RefCell<Maps>>,
     /// The book that is open.
     pub book: Option<Book>,
+    /// The end poem and the credits, after leaving the End the first time.
+    pub credits: Option<crate::credits::Credits>,
     pub advancements: Advancements,
     pub stats: Stats,
     dead: bool,
@@ -239,6 +241,7 @@ impl Game {
             fishing: false,
             sign: None,
             book: None,
+            credits: None,
             advancements: Advancements::new(words.clone()),
             stats: Stats::new(words.clone()),
             border: Border::default(),
@@ -344,6 +347,7 @@ impl Game {
         self.hand = Hand::default();
         self.died = None;
         self.book = None;
+        self.credits = None;
         self.advancements.left();
         self.stats.left();
         self.border = Border::default();
